@@ -833,12 +833,17 @@ namespace
                     return;
                 }
                 UE_LOG(LogSEPResNode, Warning,
-                    TEXT("[SEPNodeDiag] === per-type node counts (TActorIterator<AFGSEPNodeBuildable>) ==="));
+                    TEXT("[SEPNodeDiag] === per-type node counts (GetAllActorsOfClass) ==="));
                 TMap<FName, int32> Counts;
-                for (TActorIterator<AFGSEPNodeBuildable> It(World); It; ++It)
+                // ★12-01 18:1x TActorIterator 在旧 SDK+520140 下返回空（ABI 铁律），
+                //   换成 GetAllActorsOfClass，否则这里永远打 total 0。
+                TArray<AActor*> AllNodes;
+                UGameplayStatics::GetAllActorsOfClass(World,
+                    AFGSEPNodeBuildable::StaticClass(), AllNodes);
+                for (AActor* A : AllNodes)
                 {
-                    const AFGSEPNodeBuildable* B = *It;
-                    if (!B)
+                    const AFGSEPNodeBuildable* B = Cast<AFGSEPNodeBuildable>(A);
+                    if (!IsValid(B))
                     {
                         continue;
                     }
