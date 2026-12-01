@@ -748,6 +748,12 @@ namespace
 
 AFGSEPNodeBuildable::AFGSEPNodeBuildable()
 {
+    // ★12-01 20:4x 联机"全部统一"：节点对所有客户端永远相关（不受距离剔除）。
+    //   原因：节点数量限制用 GetAllActorsOfClass 遍历世界节点统计；若节点按距离剔除，
+    //   各玩家看到的节点数不同 ⇒ 限制额度不统一。bAlwaysRelevant 是 AActor 原生 UPROPERTY，
+    //   构造函数里直接设，不改 .h、零 UHT/C2143 风险。
+    bAlwaysRelevant = true;
+
     // 明确的层级：Root(actor 原点=地基表面) -> {网格, 碰撞盒}
     // 为什么必须显式建根：如果让网格自己当根，网格的 mPositionOffset 会变成 actor 位移，
     // 碰撞盒再叠一次 offset 就偏移两倍；层级固定后两者的相对位置都相对同一个原点算，
