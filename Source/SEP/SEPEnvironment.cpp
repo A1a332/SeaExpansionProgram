@@ -7711,6 +7711,7 @@ static constexpr float GSEPWaterHysteresisUU = 60.f;   // 0.6m 缓冲带（Pawn/
 static constexpr float GSEPCamSubmergeUU = 20.f;       // 相机低于水面 20uu(2cm) 才算水下
 static constexpr float GSEPCamStateHoldSec = 0.25f;    // 状态要连续稳定 0.25s 才切换（去抖）
 static bool  GSEPWetState = false;        // ★相机在水下（稳定后）；驱动 PP/FOV/雾
+static bool  GSEPSwimState = false;       // ★12-02 01:2x Pawn 是否在游泳体积（独立！绝不写 GSEPWetState）
 static bool  GSEPCamStateCand = false;    // 稳定计时中的候选状态
 static float GSEPCamStateHold = 0.f;      // 候选状态已持续的时间
 static float GSEPWetBlend = 0.f;          // 水下后处理当前实际权重（插值用）
@@ -7860,6 +7861,7 @@ void USEPEnvironmentSubsystem::UpdateWaterState(APawn* Pawn)
     {
         GSEPWetWorld = World;
         GSEPWetState = false;
+        GSEPSwimState = false;
         GSEPCamStateCand = false;
         GSEPCamStateHold = 0.f;
         GSEPWetBlend = 0.f;
@@ -7872,24 +7874,28 @@ void USEPEnvironmentSubsystem::UpdateWaterState(APawn* Pawn)
         const float SurfZ = SeaSurfaceUU;
         const bool bWithinXY =
             FMath::Abs(P.X) < WaterHalfExtentUU && FMath::Abs(P.Y) < WaterHalfExtentUU;
+        // ★12-02 01:2x 回归修复：① 只写 GSEPSwimState（局部游泳状态），
+        //   绝不碰 GSEPWetState —— 后者由下面 ② 的相机 0.6m+0.2s 滞回独立管理。
+        //   旧代码在这里直接写 GSEPWetState，Pawn 在水面 ±60uu 抖动时每 0.5s
+        //   把它翻一次 ⇒ 后处理/雾硬切 ⇒ 截图整片灰白（就是这次的 bug）。
         if (!bWithinXY || P.Z <= SeaFloorUU)
         {
             bInWater = false;
-            GSEPWetState = false;
+            GSEPSwimState = false;
         }
         else if (P.Z < SurfZ - GSEPWaterHysteresisUU)
         {
             bInWater = true;
-            GSEPWetState = true;
+            GSEPSwimState = true;
         }
         else if (P.Z > SurfZ + GSEPWaterHysteresisUU)
         {
             bInWater = false;
-            GSEPWetState = false;
+            GSEPSwimState = false;
         }
         else
         {
-            bInWater = GSEPWetState;   // 水面 ±0.6m 缓冲带：不切状态，防每帧抖
+            bInWater = GSEPSwimState;   // 水面 ±0.6m 缓冲带：不切状态，防每帧抖
         }
     }
 
