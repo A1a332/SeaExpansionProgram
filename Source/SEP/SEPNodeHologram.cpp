@@ -13,6 +13,7 @@
 #include "GameFramework/CharacterMovementComponent.h"   // UCharacterMovementComponent::CurrentFloor
 #include "GameFramework/PlayerController.h"             // APlayerController::GetPawn()
 #include "EngineUtils.h"                        // TActorIterator（找世界里的全息图实例）
+#include "Kismet/GameplayStatics.h"             // GetAllActorsOfClass（节点计数：ABI 安全，替代 TActorIterator）
 #include "FGRecipe.h"
 #include "UObject/UObjectGlobals.h"
 
@@ -405,10 +406,15 @@ void ASEPSepNodeHologram::SEPCheckNodeTypeLimit()
 
     // 统计世界里该资源类型（不区分纯度）的 SEP 节点建造物。
     int32 Count = 0;
-    for (TActorIterator<AFGSEPNodeBuildable> It(GetWorld()); It; ++It)
+    // ★12-01 10:2x 实测限制不触发 ⇒ TActorIterator 在旧 SDK+520140 下走接口遍历
+    //   会返回空（项目 ABI 铁律），改用 GetAllActorsOfClass（IsA 判定，不碰接口 vtable）。
+    TArray<AActor*> AllNodes;
+    UGameplayStatics::GetAllActorsOfClass(GetWorld(),
+        AFGSEPNodeBuildable::StaticClass(), AllNodes);
+    for (AActor* A : AllNodes)
     {
-        const AFGSEPNodeBuildable* B = *It;
-        if (B && B->SEPGetResourceKey() == Key)
+        const AFGSEPNodeBuildable* B = Cast<AFGSEPNodeBuildable>(A);
+        if (IsValid(B) && B->SEPGetResourceKey() == Key)
         {
             ++Count;
         }
@@ -417,6 +423,19 @@ void ASEPSepNodeHologram::SEPCheckNodeTypeLimit()
     // ★11-30 18:3x 上限不再固定 25：按玩家已购买的最高 HUB 档位分 4 段放开（5/10/20/25）。
     const int32 Tier = SEPGetHighestTechTier(GetWorld());
     const int32 Limit = SEPNodeLimitForTier(Tier);
+
+    // ★12-01 诊断：每 2 秒打一次计数，确认统计真的在跑（之前 TActorIterator 恒 0）。
+    {
+        static double LastNodeLimitDiag = -100.0;
+        const double NowDiag = GetWorld() ? GetWorld()->GetTimeSeconds() : 0.0;
+        if (NowDiag - LastNodeLimitDiag > 2.0)
+        {
+            LastNodeLimitDiag = NowDiag;
+            UE_LOG(LogSEPHologram, Warning,
+                TEXT("[SEPHologram] node limit check: key=%s count=%d limit=%d tier=%d (total scanned=%d)"),
+                *Key.ToString(), Count, Limit, Tier, AllNodes.Num());
+        }
+    }
 
     if (Count < Limit)
     {
