@@ -364,11 +364,11 @@ namespace
             if (Key == FName(E.Key)) { Base = E.Limit; break; }
         }
 
-        // ★12-02 00:3x 节点数量倍率：同一个 cfg 里两套值，按 NetMode 自动选对应那行：
-        //   Saved/Configs/SEP_NodeMultiplier.cfg 内容：
+        // ★12-02 00:4x 节点数量倍率：同一个 cfg 里两套值，按 NetMode 自动选对应那行：
+        //   <游戏安装目录>/FactoryGame/Configs/SEP_NodeMultiplier.cfg 内容（同 SML.cfg 一处）：
         //     SP=1        ← 单人模式（本机）
         //     MP=1        ← 服务器/多人联机（所有玩家须放同一份）
-        //   值只能是 1 / 5 / 10；选图前改 txt 重启生效；文件缺失/非法行 = 默认 1。
+        //   值限 1~20 任意整数；选图前改 cfg 重启生效；文件缺失/非法行 = 默认 1。
         //   static 缓存各一套，读一次。
         static int32 MulSP = -1, MulMP = -1;
         int32& Mul = bMultiplayer ? MulMP : MulSP;
@@ -376,7 +376,7 @@ namespace
         {
             Mul = 1;
             const FString CfgPath = FPaths::Combine(
-                FPaths::ProjectSavedDir(), TEXT("Configs"), TEXT("SEP_NodeMultiplier.cfg"));
+                FPaths::ProjectDir(), TEXT("Configs"), TEXT("SEP_NodeMultiplier.cfg"));
             TArray<FString> Lines;
             if (FFileHelper::LoadFileToStringArray(Lines, *CfgPath))
             {
@@ -386,7 +386,7 @@ namespace
                     const FString T = Line.TrimStartAndEnd();
                     if (!T.StartsWith(Prefix, ESearchCase::IgnoreCase)) { continue; }
                     const int32 Raw = FCString::Atoi(*T.Mid(3));
-                    if (Raw == 1 || Raw == 5 || Raw == 10) { Mul = Raw; }
+                    if (Raw >= 1 && Raw <= 20) { Mul = Raw; }   // 1~20 任意整数
                     break;
                 }
             }
