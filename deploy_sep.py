@@ -246,8 +246,9 @@ def deploy():
                 cfg_default = (
                     "# Sea Expansion Program - Node Count Multiplier\r\n"
                     "# Edit and restart the game. SP = single-player, MP = server/multiplayer\r\n"
-                    "# (all players use the same MP value). Values 1~20; decimals take the\r\n"
-                    "# integer part (1.5 -> 1, 2.9 -> 2, 0.5 -> 0 = default 1). Out of range = 1.\r\n"
+                    "# SP max 20; MP max 10 (server perf, all players use the same).\r\n"
+                    "# Decimals take integer part (1.5 -> 1, 2.9 -> 2, 0.5 -> 0 = default 1).\r\n"
+                    "# Out of range = 1.\r\n"
                     "#\r\n"
                     "# The SP/MP number MULTIPLIES every count listed below:\r\n"
                     "#   SP=1 -> as listed (Iron 6); SP=2 -> x2 (Iron 12); SP=20 -> x20 (Iron 120).\r\n"
