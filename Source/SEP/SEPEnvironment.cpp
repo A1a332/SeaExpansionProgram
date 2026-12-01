@@ -7714,6 +7714,7 @@ static bool  GSEPWetState = false;        // ★相机在水下（稳定后）�
 static bool  GSEPSwimState = false;       // ★12-02 01:2x Pawn 是否在游泳体积（独立！绝不写 GSEPWetState）
 static bool  GSEPCamStateCand = false;    // 稳定计时中的候选状态
 static float GSEPCamStateHold = 0.f;      // 候选状态已持续的时间
+static float GSEPCamAboveAcc = 0.f;       // ★12-02 01:3x 相机在水面上方的累计时间（不要求连续，防沉浮拖出水）
 static float GSEPWetBlend = 0.f;          // 水下后处理当前实际权重（插值用）
 static TWeakObjectPtr<UWorld> GSEPWetWorld;
 
@@ -7864,6 +7865,7 @@ void USEPEnvironmentSubsystem::UpdateWaterState(APawn* Pawn)
         GSEPSwimState = false;
         GSEPCamStateCand = false;
         GSEPCamStateHold = 0.f;
+        GSEPCamAboveAcc = 0.f;
         GSEPWetBlend = 0.f;
         Cycle::bUnderwaterFogBoost = false;
     }
@@ -7934,6 +7936,7 @@ void USEPEnvironmentSubsystem::UpdateWaterState(APawn* Pawn)
                 GSEPCamStateHold = 0.f;
             }
             GSEPCamStateHold += World->GetDeltaSeconds();
+            GSEPCamAboveAcc = 0.f;         // 进水时清零"累计在水面上方"计时
             if (!GSEPWetState && GSEPCamStateHold >= GSEPCamStateHoldSec)
             {
                 GSEPWetState = true;       // 沉满 0.2s 才正式进水
@@ -7947,16 +7950,31 @@ void USEPEnvironmentSubsystem::UpdateWaterState(APawn* Pawn)
                 GSEPCamStateCand = bTarget;
                 GSEPCamStateHold = 0.f;
             }
-            GSEPCamStateHold += World->GetDeltaSeconds();
-            if (GSEPWetState && GSEPCamStateHold >= GSEPCamStateHoldSec)
+            const float Dt = World->GetDeltaSeconds();
+            GSEPCamStateHold += Dt;
+            GSEPCamAboveAcc += Dt;         // ★12-02 01:3x 累计在水面上方（不要求连续）
+            // 连续满 0.25s **或** 累计满 0.3s（沉浮时连续计时反复归零，靠累计兜底）
+            // ⇒ 正式出水。防止玩家上下游动时被拖在水下状态 10 秒、画面灰白/错挂水下效。
+            if (GSEPWetState
+                && (GSEPCamStateHold >= GSEPCamStateHoldSec || GSEPCamAboveAcc >= 0.3f))
             {
-                GSEPWetState = false;      // 浮出水面 0.6m 并保持 0.2s 才正式出水
+                GSEPWetState = false;
+                GSEPCamAboveAcc = 0.f;
             }
         }
         else
         {
-            // 缓冲带：维持原状态，但不清计时（轻微浮动出缓冲带再回来，计时继续）
-            // 只有真正跨越到反方向才由上面两个分支重置。
+            // 缓冲带：维持原状态。★12-02 01:3x 相机在水面以上（哪怕没到 +0.6m）
+            //   也累计"上方时间"，沉浮时靠累计超时兜底出水。
+            if (CamLoc.Z > SeaSurfaceUU)
+            {
+                GSEPCamAboveAcc += World->GetDeltaSeconds();
+                if (GSEPWetState && GSEPCamAboveAcc >= 0.3f)
+                {
+                    GSEPWetState = false;
+                    GSEPCamAboveAcc = 0.f;
+                }
+            }
         }
     }
     // ★11-29 16:58 把"水下"状态同步给雾（水下恢复满雾 ⇒ 青绿回来，见 bUnderwaterFogBoost）。
