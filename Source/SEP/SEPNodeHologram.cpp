@@ -377,6 +377,8 @@ namespace
             Mul = 1;
             const FString CfgPath = FPaths::Combine(
                 FPaths::ProjectDir(), TEXT("Configs"), TEXT("SEP_NodeMultiplier.cfg"));
+            // ★12-02 01:1x cfg 由 SEPLoadCycleState 在载入存档时生成（新档/老档都覆盖）。
+            //   这里只读，不生成；文件缺失时按默认 1 处理。
             TArray<FString> Lines;
             if (FFileHelper::LoadFileToStringArray(Lines, *CfgPath))
             {
