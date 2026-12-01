@@ -5983,9 +5983,13 @@ static void SEPBanLeavesAsFuel(UWorld* World)
     }
 
     // 要清的三个属性（soft class / class / 存档兼容的 deprecated 数组）
+    // ★12-01 10:2x 实测草叶仍能烧 ⇒ 补上 mFuelClassesInInventory。
+    //   SDK: GetAvailableFuelClasses/CalculateUnlockedFuelTypes/FilterFuelClasses 才是运行时判定，
+    //   mFuelClassesInInventory 是 Replicated 的"背包里能用的燃料类"，漏清它就会出现 CDO 清了仍可烧。
     static const TCHAR* const PropNames[] = {
         TEXT("mDefaultFuelClasses"),
         TEXT("mAvailableFuelClasses"),
+        TEXT("mFuelClassesInInventory"),
         TEXT("mFuelClasses_DEPRECATED"),
     };
 
@@ -6023,6 +6027,9 @@ static void SEPBanLeavesAsFuel(UWorld* World)
                 }
                 if (IsLeavesPath(Path))
                 {
+                    UE_LOG(LogSEPEnv, Warning,
+                        TEXT("[SEPLeavesFuelBan] CDO remove: class=%s prop=%s idx=%d path=%s"),
+                        *C->GetName(), PropName, i, *Path);
                     Helper.RemoveValues(i, 1);
                     ++Removed;
                     bTouchedClass = true;
@@ -6050,6 +6057,7 @@ static void SEPBanLeavesAsFuel(UWorld* World)
         if (!Gen || !IsValid(Gen)) { continue; }
         static const TCHAR* const InstProps[] = {
             TEXT("mAvailableFuelClasses"),
+            TEXT("mFuelClassesInInventory"),
             TEXT("mDefaultFuelClasses"),
         };
         bool bTouchedInst = false;
