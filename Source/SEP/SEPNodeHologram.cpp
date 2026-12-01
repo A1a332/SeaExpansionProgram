@@ -383,10 +383,9 @@ namespace
         {
             return;
         }
-        const FText Text = SEPSepLocalize(
-            TEXT("此节点数量已达上限"),
-            TEXT("Node count limit reached"));
-        Prop->SetPropertyValue_InContainer(CDO, Text);
+        const FString ZhText = FString::Printf(TEXT("此节点数量 %d/%d"), Count, Limit);
+        const FString EnText = FString::Printf(TEXT("Node count %d/%d"), Count, Limit);
+        Prop->SetPropertyValue_InContainer(CDO, SEPSepLocalize(*ZhText, *EnText));
     }
 }
 
