@@ -346,10 +346,10 @@ namespace
             { TEXT("Limestone"), 3 },   // 石灰石 3
             { TEXT("Leaves"),    2 },   // 草矿 2
             { TEXT("SAM"),       2 },   // SAM 2（12-02 用户调整：1→2）
-            { TEXT("Quartz"),    4 },   // 石英 4
-            { TEXT("Caterium"),  3 },   // 钕金 3
+            { TEXT("Quartz"),    3 },   // 石英 3（12-02 用户调整：4→3）
+            { TEXT("Caterium"),  2 },   // 钕金 2（12-02 用户调整：3→2）
             { TEXT("Coal"),      4 },   // 煤矿 4
-            { TEXT("Sulfur"),    4 },   // 硫矿 4（12-02 用户调整：2→4）
+            { TEXT("Sulfur"),    2 },   // 硫矿 2（12-02 用户调整：4→2）
             { TEXT("Oil"),       4 },   // 原油 4
             { TEXT("Geyser"),    6 },   // 间歇泉 6（12-02 用户调整：3→6）
             { TEXT("Bauxite"),   2 },   // 铝土 2
