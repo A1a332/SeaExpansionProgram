@@ -231,6 +231,19 @@ def deploy():
     if not ok:
         print("[deploy] RESULT: at least one target is INCOMPLETE -- re-run after closing the game.")
         return 2
+    # ★12-02 00:3x 节点数量倍率配置：Saved/Configs/SEP_NodeMultiplier.cfg，
+    #   首次不存在时创建默认（SP=1 本机 / MP=1 联机，可改 1/5/10）；已存在不覆盖玩家设置。
+    try:
+        saved_dir = os.path.join(os.environ.get("LOCALAPPDATA", ""), "FactoryGame", "Saved")
+        cfg_dir = os.path.join(saved_dir, "Configs")
+        cfg = os.path.join(cfg_dir, "SEP_NodeMultiplier.cfg")
+        if os.path.isdir(saved_dir) and not os.path.exists(cfg):
+            os.makedirs(cfg_dir, exist_ok=True)
+            with open(cfg, "w", encoding="ascii", newline="\r\n") as f:
+                f.write("SP=1\r\nMP=1\r\n")
+            print(f"[deploy] created default node-multiplier config: {cfg}")
+    except Exception as e:
+        print(f"[deploy] WARN: could not create node-multiplier config: {e}")
     print("[deploy] RESULT: all targets up to date.")
     return 0
 
