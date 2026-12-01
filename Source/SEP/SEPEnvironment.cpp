@@ -607,6 +607,33 @@ static bool bFreshSave = false; // ★首次建立存档（无状态文件）⇒
             return;
         }
         Cycle::bStateLoaded = true;
+
+        // ★12-02 01:1x 首次建/载入存档时生成节点倍率 cfg（全局一份，所有存档共用同一份）。
+        //   从 SMM 安装的玩家不会跑 deploy_sep.py，靠这里自生成；只写一次，绝不覆盖已有文件。
+        {
+            const FString CfgPath = FPaths::Combine(
+                FPaths::ProjectDir(), TEXT("Configs"), TEXT("SEP_NodeMultiplier.cfg"));
+            if (!FPaths::FileExists(CfgPath))
+            {
+                const FString CfgDir = FPaths::GetPath(CfgPath);
+                IFileManager::Get().MakeDirectory(*CfgDir, true);
+                const FString DefaultCfg =
+                    TEXT("# Sea Expansion Program - Node Count Multiplier\r\n")
+                    TEXT("# Edit and restart the game.\r\n")
+                    TEXT("# SP = single-player (max 20); MP = multiplayer (max 10, server perf).\r\n")
+                    TEXT("# Decimals take integer part (1.5 -> 1, 2.9 -> 2); out of range = 1.\r\n")
+                    TEXT("# The number MULTIPLIES every base count below:\r\n")
+                    TEXT("#   Iron 6  Copper 4  Limestone 3  Leaves 2  SAM 2  Quartz 3\r\n")
+                    TEXT("#   Caterium 2  Coal 4  Sulfur 2  Oil 4  Geyser 3  Bauxite 2\r\n")
+                    TEXT("#   Uranium 1  Nitrogen 1\r\n")
+                    TEXT("\r\nSP=1\r\nMP=1\r\n");
+                FFileHelper::SaveStringToFile(DefaultCfg, *CfgPath,
+                    FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM);
+                UE_LOG(LogSEPEnv, Warning,
+                    TEXT("[SEPCycle] created default node-multiplier cfg: %s"), *CfgPath);
+            }
+        }
+
         const FString Path = Cycle::StateFilePath(World);
         FString Content;
         if (FFileHelper::LoadFileToString(Content, *Path))
