@@ -16,6 +16,8 @@
 #include "Kismet/GameplayStatics.h"             // GetAllActorsOfClass（节点计数：ABI 安全，替代 TActorIterator）
 #include "FGRecipe.h"
 #include "UObject/UObjectGlobals.h"
+#include "Misc/FileHelper.h"                  // FFileHelper::LoadFileToString（节点倍率 txt）
+#include "Misc/Paths.h"                       // FPaths::ProjectSavedDir
 
 #include "SEPNodeBuildable.h"                   // AFGSEPNodeBuildable（打中自己节点的例外）
 #include "SEPNodeBuildData.h"                   // USEPSepNodeRecipeBase
@@ -337,7 +339,7 @@ namespace
      *   不再随阶段变化，也不再按纯度分档。额度全世界共用（联机 AlwaysRelevant）。
      *   表里没列的（旧档兼容的 Biomass 等）给保守默认 3。
      */
-    int32 SEPNodeLimitForKey(FName Key)
+    int32 SEPNodeLimitForKey(FName Key, bool bMultiplayer)
     {
         struct FLimitEntry { const TCHAR* Key; int32 Limit; };
         static const FLimitEntry Limits[] = {
@@ -351,16 +353,48 @@ namespace
             { TEXT("Coal"),      4 },   // 煤矿 4
             { TEXT("Sulfur"),    2 },   // 硫矿 2（12-02 用户调整：4→2）
             { TEXT("Oil"),       4 },   // 原油 4
-            { TEXT("Geyser"),    6 },   // 间歇泉 6（12-02 用户调整：3→6）
+            { TEXT("Geyser"),    3 },   // 间歇泉 3（12-02 用户调整：6→3）
             { TEXT("Bauxite"),   2 },   // 铝土 2
             { TEXT("Uranium"),   1 },   // 铀矿 1
             { TEXT("Nitrogen"),  1 },   // 氮气 1
         };
+        int32 Base = 3;   // 未列（Biomass 旧档兼容等）：保守默认
         for (const FLimitEntry& E : Limits)
         {
-            if (Key == FName(E.Key)) { return E.Limit; }
+            if (Key == FName(E.Key)) { Base = E.Limit; break; }
         }
-        return 3;   // 未列（Biomass 旧档兼容等）：保守默认
+
+        // ★12-02 00:3x 节点数量倍率：同一个 cfg 里两套值，按 NetMode 自动选对应那行：
+        //   Saved/Configs/SEP_NodeMultiplier.cfg 内容：
+        //     SP=1        ← 单人模式（本机）
+        //     MP=1        ← 服务器/多人联机（所有玩家须放同一份）
+        //   值只能是 1 / 5 / 10；选图前改 txt 重启生效；文件缺失/非法行 = 默认 1。
+        //   static 缓存各一套，读一次。
+        static int32 MulSP = -1, MulMP = -1;
+        int32& Mul = bMultiplayer ? MulMP : MulSP;
+        if (Mul < 0)
+        {
+            Mul = 1;
+            const FString CfgPath = FPaths::Combine(
+                FPaths::ProjectSavedDir(), TEXT("Configs"), TEXT("SEP_NodeMultiplier.cfg"));
+            TArray<FString> Lines;
+            if (FFileHelper::LoadFileToStringArray(Lines, *CfgPath))
+            {
+                const TCHAR* Prefix = bMultiplayer ? TEXT("MP=") : TEXT("SP=");
+                for (const FString& Line : Lines)
+                {
+                    const FString T = Line.TrimStartAndEnd();
+                    if (!T.StartsWith(Prefix, ESearchCase::IgnoreCase)) { continue; }
+                    const int32 Raw = FCString::Atoi(*T.Mid(3));
+                    if (Raw == 1 || Raw == 5 || Raw == 10) { Mul = Raw; }
+                    break;
+                }
+            }
+            UE_LOG(LogSEPHologram, Warning,
+                TEXT("[SEPHologram] node multiplier (%s) from %s = %d"),
+                bMultiplayer ? TEXT("MP") : TEXT("SP"), *CfgPath, Mul);
+        }
+        return Base * Mul;
     }
 
     /**
@@ -449,7 +483,9 @@ void ASEPSepNodeHologram::SEPCheckNodeTypeLimit()
     }
 
     // ★12-01 23:5x 上限按资源类型固定（作者推荐数量表），不分纯度、不随阶段变。
-    const int32 Limit = SEPNodeLimitForKey(Key);
+    // ★12-02 00:2x 倍率按 NetMode 分本机/联机两套 txt。
+    const bool bMultiplayerForLimit = GetWorld() && GetWorld()->GetNetMode() != NM_Standalone;
+    const int32 Limit = SEPNodeLimitForKey(Key, bMultiplayerForLimit);
 
     // ★12-01 诊断：每 2 秒打一次计数，确认统计真的在跑（之前 TActorIterator 恒 0）。
     {
