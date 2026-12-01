@@ -385,8 +385,10 @@ namespace
                 {
                     const FString T = Line.TrimStartAndEnd();
                     if (!T.StartsWith(Prefix, ESearchCase::IgnoreCase)) { continue; }
-                    const int32 Raw = FCString::Atoi(*T.Mid(3));
-                    if (Raw >= 1 && Raw <= 20) { Mul = Raw; }   // 1~20 任意整数
+                    // ★12-02 00:5x Atoi 只取小数点前的整数部分：1.5→1、2.9→2、0.5→0。
+                    //   0 或 >20 都回退默认 1。
+                    const int32 Raw = FCString::Atoi(*T.Mid(3).TrimStartAndEnd());
+                    if (Raw >= 1 && Raw <= 20) { Mul = Raw; }
                     break;
                 }
             }
