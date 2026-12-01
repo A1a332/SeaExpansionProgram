@@ -368,7 +368,7 @@ namespace
         //   <游戏安装目录>/FactoryGame/Configs/SEP_NodeMultiplier.cfg 内容（同 SML.cfg 一处）：
         //     SP=1        ← 单人模式（本机）
         //     MP=1        ← 服务器/多人联机（所有玩家须放同一份）
-        //   值限 1~20 任意整数；选图前改 cfg 重启生效；文件缺失/非法行 = 默认 1。
+        //   单人(SP)上限 20、联机(MP)上限 10（防卡顿）；选图前改 cfg 重启生效；非法 = 默认 1。
         //   static 缓存各一套，读一次。
         static int32 MulSP = -1, MulMP = -1;
         int32& Mul = bMultiplayer ? MulMP : MulSP;
@@ -385,10 +385,11 @@ namespace
                 {
                     const FString T = Line.TrimStartAndEnd();
                     if (!T.StartsWith(Prefix, ESearchCase::IgnoreCase)) { continue; }
-                    // ★12-02 00:5x Atoi 只取小数点前的整数部分：1.5→1、2.9→2、0.5→0。
-                    //   0 或 >20 都回退默认 1。
+                    // ★12-02 01:0x Atoi 只取小数点前的整数部分：1.5→1、2.9→2、0.5→0。
+                    //   单人上限 20 / 联机上限 10（防卡顿）；越界回退默认 1。
                     const int32 Raw = FCString::Atoi(*T.Mid(3).TrimStartAndEnd());
-                    if (Raw >= 1 && Raw <= 20) { Mul = Raw; }
+                    const int32 HardMax = bMultiplayer ? 10 : 20;
+                    if (Raw >= 1 && Raw <= HardMax) { Mul = Raw; }
                     break;
                 }
             }
