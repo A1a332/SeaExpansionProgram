@@ -231,17 +231,41 @@ def deploy():
     if not ok:
         print("[deploy] RESULT: at least one target is INCOMPLETE -- re-run after closing the game.")
         return 2
-    # ★12-02 00:3x 节点数量倍率配置：Saved/Configs/SEP_NodeMultiplier.cfg，
-    #   首次不存在时创建默认（SP=1 本机 / MP=1 联机，可改 1/5/10）；已存在不覆盖玩家设置。
+    # ★12-02 00:4x 节点数量倍率配置：<Steam>/FactoryGame/Configs/SEP_NodeMultiplier.cfg，
+    #   和 SML.cfg 等 mod 配置放一起。首次不存在时创建默认
+    #   （SP=1 本机 / MP=1 联机，可改 1/5/10）；已存在不覆盖玩家设置。
     try:
-        saved_dir = os.path.join(os.environ.get("LOCALAPPDATA", ""), "FactoryGame", "Saved")
-        cfg_dir = os.path.join(saved_dir, "Configs")
-        cfg = os.path.join(cfg_dir, "SEP_NodeMultiplier.cfg")
-        if os.path.isdir(saved_dir) and not os.path.exists(cfg):
-            os.makedirs(cfg_dir, exist_ok=True)
-            with open(cfg, "w", encoding="ascii", newline="\r\n") as f:
-                f.write("SP=1\r\nMP=1\r\n")
-            print(f"[deploy] created default node-multiplier config: {cfg}")
+        created = False
+        for mods_dir in [LOCALAPP_MODS] + STEAM_CANDIDATES:
+            if not os.path.isdir(mods_dir):
+                continue
+            factory_dir = os.path.dirname(mods_dir)   # <...>/FactoryGame
+            cfg_dir = os.path.join(factory_dir, "Configs")
+            cfg = os.path.join(cfg_dir, "SEP_NodeMultiplier.cfg")
+            if os.path.isdir(cfg_dir) and not os.path.exists(cfg):
+                cfg_default = (
+                    "# Sea Expansion Program - Node Count Multiplier\r\n"
+                    "# Edit and restart the game. SP = single-player, MP = server/multiplayer\r\n"
+                    "# (all players use the same MP value). Values 1~20; out of range = 1.\r\n"
+                    "#\r\n"
+                    "# The SP/MP number MULTIPLIES every count listed below:\r\n"
+                    "#   SP=1 -> as listed (Iron 6); SP=2 -> x2 (Iron 12); SP=20 -> x20 (Iron 120).\r\n"
+                    "#\r\n"
+                    "# Base counts (multiplier 1, purity-independent):\r\n"
+                    "#   Iron 6   Copper 4   Limestone 3   Leaves 2\r\n"
+                    "#   SAM 2    Quartz 3   Caterium 2     Coal 4\r\n"
+                    "#   Sulfur 2 Oil 4     Geyser 3       Bauxite 2\r\n"
+                    "#   Uranium 1 Nitrogen 1\r\n"
+                    "#\r\n"
+                    "# Over-limit old saves: nodes kept, no new ones until count drops.\r\n"
+                    "\r\nSP=1\r\nMP=1\r\n"
+                )
+                with open(cfg, "w", encoding="utf-8", newline="\r\n") as f:
+                    f.write(cfg_default)
+                print(f"[deploy] created default node-multiplier config: {cfg}")
+                created = True
+        if not created:
+            print("[deploy] NOTE: node-multiplier cfg not created (no Configs dir found)")
     except Exception as e:
         print(f"[deploy] WARN: could not create node-multiplier config: {e}")
     print("[deploy] RESULT: all targets up to date.")
