@@ -383,8 +383,14 @@ namespace
         {
             return;
         }
-        const FString ZhText = FString::Printf(TEXT("此节点数量 %d/%d"), Count, Limit);
-        const FString EnText = FString::Printf(TEXT("Node count %d/%d"), Count, Limit);
+        // ★12-02 00:1x 旧档超量（Count > Limit）时多提示一句"请拆除多余节点"，
+        //   正常放满（Count == Limit）只显示数量，避免误导玩家以为要拆刚放满的那些。
+        const FString ZhText = (Count > Limit)
+            ? FString::Printf(TEXT("此节点数量 %d/%d，超出上限，请拆除多余节点"), Count, Limit)
+            : FString::Printf(TEXT("此节点数量 %d/%d"), Count, Limit);
+        const FString EnText = (Count > Limit)
+            ? FString::Printf(TEXT("Node count %d/%d - over limit, please remove extras"), Count, Limit)
+            : FString::Printf(TEXT("Node count %d/%d"), Count, Limit);
         Prop->SetPropertyValue_InContainer(CDO, SEPSepLocalize(*ZhText, *EnText));
     }
 }
