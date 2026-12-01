@@ -6044,22 +6044,33 @@ static void SEPBanLeavesAsFuel(UWorld* World)
         Classes.Num(), Touched, Removed);
     } // if (bFirst)
 
-    // ★已建好的发电机实例：mAvailableFuelClasses 是 CDO 的快照，改 CDO 不影响它们。
-    //   遍历本世界所有燃料生成器实例，反射清 mAvailableFuelClasses 里的 Desc_Leaves。
-    //   mDefaultFuelClasses 是 EditDefaultsOnly，实例上一般与 CDO 同步，这里一并清兜底。
+    (void)World;   // 实例清理由 SEPBanLeavesInWorldInstances() 负责（进图一次 + Update 低频兜底）
+}
+
+// ★清掉本世界所有燃料生成器实例上的草叶燃料类。
+//   mAvailableFuelClasses/mFuelClassesInInventory 是 Replicated 快照、mDefaultFuelClasses 是 CDO 拷贝，
+//   三者都要清。进图调一次 + Update 每 1s 兜底 —— 覆盖读档晚 spawn / 新建 / 存档恢复的实例。
+//   纯反射，不碰成员偏移（ABI 铁律）。
+static void SEPBanLeavesInWorldInstances(UWorld* World)
+{
     if (!World) { return; }
+    auto IsLeavesPath = [](const FString& Path)
+    {
+        return Path.Contains(TEXT("Desc_Leaves"))
+            || Path.Contains(TEXT("/GenericBiomass/Desc_Leaves"));
+    };
     TArray<AActor*> Gens;
     UGameplayStatics::GetAllActorsOfClass(World, AFGBuildableGeneratorFuel::StaticClass(), Gens);
+    static const TCHAR* const InstProps[] = {
+        TEXT("mAvailableFuelClasses"),
+        TEXT("mFuelClassesInInventory"),
+        TEXT("mDefaultFuelClasses"),
+    };
     int32 InstTouched = 0, InstRemoved = 0;
     for (AActor* A : Gens)
     {
         AFGBuildableGeneratorFuel* Gen = Cast<AFGBuildableGeneratorFuel>(A);
         if (!Gen || !IsValid(Gen)) { continue; }
-        static const TCHAR* const InstProps[] = {
-            TEXT("mAvailableFuelClasses"),
-            TEXT("mFuelClassesInInventory"),
-            TEXT("mDefaultFuelClasses"),
-        };
         bool bTouchedInst = false;
         for (const TCHAR* PropName : InstProps)
         {
@@ -6095,15 +6106,20 @@ static void SEPBanLeavesAsFuel(UWorld* World)
         }
         if (bTouchedInst) { ++InstTouched; }
     }
-    UE_LOG(LogSEPEnv, Warning,
-        TEXT("[SEPLeavesFuelBan] world instances=%d touched=%d removed=%d (existing generators)"),
-        Gens.Num(), InstTouched, InstRemoved);
+    // 只在真的清到东西时打日志，避免每 1s 刷屏
+    if (InstRemoved > 0)
+    {
+        UE_LOG(LogSEPEnv, Warning,
+            TEXT("[SEPLeavesFuelBan] world instances=%d touched=%d removed=%d (existing generators)"),
+            Gens.Num(), InstTouched, InstRemoved);
+    }
 }
 
 void USEPEnvironmentSubsystem::OnWorldBeginPlay(UWorld& InWorld)
 {
     // 草叶禁燃：CDO 全局改一次 + 本世界已建好的发电机实例逐个清。
     SEPBanLeavesAsFuel(&InWorld);
+    SEPBanLeavesInWorldInstances(&InWorld);
     Super::OnWorldBeginPlay(InWorld);
 
     // Only the SEP sea map carries an actor tagged "SEPEnvSun" (stamped in
@@ -7736,6 +7752,18 @@ void USEPEnvironmentSubsystem::Update()
     if (!bIsSEPMap)
     {
         return;
+    }
+
+    // ★草叶禁燃兜底：每 1 秒扫一次世界里的燃料生成器，清掉草叶燃料类。
+    //   覆盖进图那一刻还没 spawn / 读档晚生成 / 新建的实例 —— 玩家只能收草做生物质。
+    {
+        static double LastLeavesBanSweep = -100.0;
+        const double NowSweep = World->GetTimeSeconds();
+        if (NowSweep - LastLeavesBanSweep >= 1.0)
+        {
+            LastLeavesBanSweep = NowSweep;
+            SEPBanLeavesInWorldInstances(World);
+        }
     }
 
     // ★★2026-11-24 时钟+MPC 是骨架，其余都是挂件。
