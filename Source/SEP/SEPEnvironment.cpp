@@ -576,6 +576,27 @@ static bool bFreshSave = false; // ★首次建立存档（无状态文件）⇒
         }
     }
 
+    /**
+     * ★12-01 20:3x 联机共用时钟：反射读 AFGGameState::mReplicatedWorldRealTimeSeconds。
+     *   原版 UPROPERTY(Replicated) double —— 服务端加载世界后经过的真实秒数，不受暂停/时间膨胀影响，
+     *   已由引擎自动复制到所有客户端。所有玩家拿到同一个值 ⇒ 昼夜/四季/天气/天体全部一致。
+     *   纯反射读（不碰 FORCEINLINE ABI，同 SaveKey 读 mReplicatedSessionName 的先例）。
+     *   返回 -1 表示字段不可用（单机/旧版/尚未复制）⇒ 调用方回退到本地 GetTimeSeconds 差。
+     */
+    static double SEPGetSharedWorldTime(UWorld* World)
+    {
+        if (!World) { return -1.0; }
+        const AGameStateBase* GS = World->GetGameState();
+        const AFGGameState* FGS = GS ? Cast<AFGGameState>(GS) : nullptr;
+        if (!FGS) { return -1.0; }
+        if (const FDoubleProperty* P = FindFProperty<FDoubleProperty>(
+                AFGGameState::StaticClass(), TEXT("mReplicatedWorldRealTimeSeconds")))
+        {
+            return P->GetPropertyValue_InContainer(FGS);
+        }
+        return -1.0;
+    }
+
     static void SEPSaveCycleState(UWorld* World, double Elapsed);  // 前向声明（Load 里新建档要写盘）
 
     /** ★11-25 19:40 新档从春8点起、老档续接退出时刻（按存档标识区分）。 */
@@ -4557,8 +4578,39 @@ UE_LOG(LogSEPEnv, Warning, TEXT("[SEPCycle] fresh save: spring 08:00 (%s)"), *Pa
         //   叠到 elapsed ⇒ 平滑快进（黄昏→入夜→星空渐现全程可见，不是瞬间跳）。
         //   TimeScale=1 时 (1-1)=0 ⇒ TimeAccum 不变，完全不影响正常节奏。
         Cycle::TimeAccum += (double)(DeltaSeconds * FMath::Max(0.f, Cycle::TimeScale - 1.f));
-        const float Elapsed = (float)FMath::Max(0.0, Cycle::SavedElapsed + (NowSec - Cycle::SessionStart) + Cycle::TimeAccum);
+        // ★12-01 20:3x 联机共用时钟：优先用原版 GameState 复制的 mReplicatedWorldRealTimeSeconds，
+        //   所有客户端拿到同一个服务端时间基准 ⇒ 昼夜/四季/天气/天体完全同步。
+        //   单机或字段尚未复制时回退到本地会话时间差（旧行为不变）。
+        // ★12-01 20:3x 联机"全部共用"时钟：
+        //   · 联机（非 Standalone）：所有玩家（含服务端）**只用服务端复制的 SharedTime 当唯一时钟**，
+        //     忽略各自本地存档时间 SavedElapsed —— 各客户端拿到的 SharedTime 是同一个服端值，
+        //     所以昼夜/四季/天气/天体/星空全部逐帧一致；读档也从服务端当前时间续，不会各走各的。
+        //   · 单机（Standalone）：保持旧逻辑 SavedElapsed + 本地时间差，老档续接行为不变。
+        const bool bMultiplayer = World->GetNetMode() != NM_Standalone;
+        const double SharedTime = SEPGetSharedWorldTime(World);
+        double BaseElapsed = 0.0;
+        if (bMultiplayer && SharedTime >= 0.0)
+        {
+            BaseElapsed = SharedTime;      // 联机：唯一共享基准，所有玩家一致
+        }
+        else
+        {
+            BaseElapsed = Cycle::SavedElapsed + (NowSec - Cycle::SessionStart);
+        }
+        const float Elapsed = (float)FMath::Max(0.0, BaseElapsed + Cycle::TimeAccum);
         Cycle::CurrentElapsed = Elapsed;
+        // 诊断：每 30 秒打一次时钟源，联机时确认所有玩家 elapsed 一致
+        {
+            static double LastClockDiag = -100.0;
+            if (Elapsed - LastClockDiag >= 30.0)
+            {
+                LastClockDiag = Elapsed;
+                UE_LOG(LogSEPEnv, Warning,
+                    TEXT("[SEPNetClock] mode=%s shared=%0.1f local=%0.1f saved=%0.1f -> elapsed=%0.1f"),
+                    bMultiplayer ? TEXT("MP") : TEXT("SP"), SharedTime,
+                    NowSec - Cycle::SessionStart, Cycle::SavedElapsed, Elapsed);
+            }
+        }
         // ★11-25 19:40 每30秒写盘（按存档标识，保持退出时刻供下次续接）
         if (Elapsed - Cycle::LastPersistSec >= 30.0)
         {
