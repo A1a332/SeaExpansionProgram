@@ -8603,27 +8603,27 @@ void USEPEnvironmentSubsystem::UpdateWaterState(APawn* Pawn)
         CamLoc = PCM0->GetCameraLocation();
     }
     {
-        // ★11-30 15:4x ⇒ 去抖**只做进水一侧**：
-        //   · 相机一升到水面-2cm 以上（或在界外/海床下）⇒ 当帧立即置 false，零延迟；
-        //   · 想进水必须沉到水面下 0.6m 并连续保持 0.2s ⇒ 水面轻微浮动不会乱挂色。
-        //
+        // ★12-01 18:1x ⇒ 去抖**两侧都做**（原来只做进水一侧）：
+        //   · 旧版出水 = 相机一升到水面-2cm 就瞬间 OUT ⇒ 玩家在水面游动时相机反复冒头，
+        //     PP 淡入到一半被硬切还原、水下染色永远建立不起来
+        //     （12-01 截图 RGB(116,124,137) 灰白、日志 camZ 97758→100015 就是证据）。
+        //   · 现在：进水沉到水面下 0.6m 保持 0.2s → 正式进水；
+        //           出水浮到水面**以上 0.6m** 保持 0.2s → 正式出水；
+        //           中间缓冲带（水面 ±0.6m）维持原状态 ⇒ 水面附近浮动不再反复切。
         const bool bCamInBounds =
             CamLoc.Z > SeaFloorUU
             && FMath::Abs(CamLoc.X) < WaterHalfExtentUU
             && FMath::Abs(CamLoc.Y) < WaterHalfExtentUU;
-        const bool bCamExited = !bCamInBounds || (CamLoc.Z > SeaSurfaceUU - GSEPCamSubmergeUU);
+        const bool bCamFarAbove = !bCamInBounds || (CamLoc.Z > SeaSurfaceUU + GSEPWaterHysteresisUU);
         const bool bCamDeep = bCamInBounds && (CamLoc.Z < SeaSurfaceUU - GSEPWaterHysteresisUU);
-        if (bCamExited)
+        // 候选状态用 GSEPCamStateCand 表示"当前计时对应的目标值"。
+        // 进入某方向时：若当前候选≠目标，重置计时并改候选；否则继续累加。
+        if (bCamDeep)
         {
-            GSEPWetState = false;          // 瞬间出水
-            GSEPCamStateCand = false;
-            GSEPCamStateHold = 0.f;
-        }
-        else if (bCamDeep)
-        {
-            if (!GSEPCamStateCand)
+            const bool bTarget = true;
+            if (GSEPCamStateCand != bTarget)
             {
-                GSEPCamStateCand = true;
+                GSEPCamStateCand = bTarget;
                 GSEPCamStateHold = 0.f;
             }
             GSEPCamStateHold += World->GetDeltaSeconds();
@@ -8632,10 +8632,24 @@ void USEPEnvironmentSubsystem::UpdateWaterState(APawn* Pawn)
                 GSEPWetState = true;       // 沉满 0.2s 才正式进水
             }
         }
+        else if (bCamFarAbove)
+        {
+            const bool bTarget = false;
+            if (GSEPCamStateCand != bTarget)
+            {
+                GSEPCamStateCand = bTarget;
+                GSEPCamStateHold = 0.f;
+            }
+            GSEPCamStateHold += World->GetDeltaSeconds();
+            if (GSEPWetState && GSEPCamStateHold >= GSEPCamStateHoldSec)
+            {
+                GSEPWetState = false;      // 浮出水面 0.6m 并保持 0.2s 才正式出水
+            }
+        }
         else
         {
-            GSEPCamStateCand = false;      // 回到缓冲带：不上不下，维持原状态
-            GSEPCamStateHold = 0.f;
+            // 缓冲带：维持原状态，但不清计时（轻微浮动出缓冲带再回来，计时继续）
+            // 只有真正跨越到反方向才由上面两个分支重置。
         }
     }
     // ★11-29 16:58 把"水下"状态同步给雾（水下恢复满雾 ⇒ 青绿回来，见 bUnderwaterFogBoost）。
