@@ -331,13 +331,36 @@ namespace
         return FMath::Clamp(Best, 0, 8);
     }
 
-    /** 当前阶段允许的单矿节点数（见上面的分段表）。 */
-    int32 SEPNodeLimitForTier(int32 Tier)
+    /**
+     * ★12-01 23:5x 节点上限改按**资源类型固定额度**（作者推荐数量表），不分纯度。
+     *   原来的"按 HUB 阶段 5/10/20/25 统一放开"作废 —— 每种矿有各自的终局数量，
+     *   不再随阶段变化，也不再按纯度分档。额度全世界共用（联机 AlwaysRelevant）。
+     *   表里没列的（旧档兼容的 Biomass 等）给保守默认 3。
+     */
+    int32 SEPNodeLimitForKey(FName Key)
     {
-        if (Tier <= 2) { return 5; }    // Phase 1
-        if (Tier <= 4) { return 10; }   // Phase 2
-        if (Tier <= 6) { return 20; }   // Phase 3
-        return GSEPMaxNodesPerType;     // Phase 4 = 25（满）
+        struct FLimitEntry { const TCHAR* Key; int32 Limit; };
+        static const FLimitEntry Limits[] = {
+            { TEXT("Iron"),      6 },   // 铁矿 6
+            { TEXT("Copper"),    4 },   // 铜矿 4
+            { TEXT("Limestone"), 3 },   // 石灰石 3
+            { TEXT("Leaves"),    2 },   // 草矿 2
+            { TEXT("SAM"),       2 },   // SAM 2（12-02 用户调整：1→2）
+            { TEXT("Quartz"),    4 },   // 石英 4
+            { TEXT("Caterium"),  3 },   // 钕金 3
+            { TEXT("Coal"),      4 },   // 煤矿 4
+            { TEXT("Sulfur"),    4 },   // 硫矿 4（12-02 用户调整：2→4）
+            { TEXT("Oil"),       4 },   // 原油 4
+            { TEXT("Geyser"),    6 },   // 间歇泉 6（12-02 用户调整：3→6）
+            { TEXT("Bauxite"),   2 },   // 铝土 2
+            { TEXT("Uranium"),   1 },   // 铀矿 1
+            { TEXT("Nitrogen"),  1 },   // 氮气 1
+        };
+        for (const FLimitEntry& E : Limits)
+        {
+            if (Key == FName(E.Key)) { return E.Limit; }
+        }
+        return 3;   // 未列（Biomass 旧档兼容等）：保守默认
     }
 
     /**
@@ -348,6 +371,8 @@ namespace
      */
     void SEPSetNodeLimitText(int32 Count, int32 Limit)
     {
+        // ★12-02 00:0x 拒绝文案固定：只在已达上限、拦第 N+1 个时显示。
+        //   "比如铁矿 6/6，放第 7 个就提示【此节点数量已达上限】"。
         UObject* CDO = USEPSepNodeLimitDisqualifier::StaticClass()->GetDefaultObject();
         if (!CDO)
         {
@@ -358,11 +383,9 @@ namespace
         {
             return;
         }
-        const FString ZhText = FString::Printf(
-            TEXT("此资源节点已达当前阶段上限（%d/%d），升级太空电梯阶段可继续解锁"), Count, Limit);
-        const FString EnText = FString::Printf(
-            TEXT("Node limit for this phase reached (%d/%d). Advance the Space Elevator phase to unlock more."), Count, Limit);
-        const FText Text = SEPSepLocalize(*ZhText, *EnText);
+        const FText Text = SEPSepLocalize(
+            TEXT("此节点数量已达上限"),
+            TEXT("Node count limit reached"));
         Prop->SetPropertyValue_InContainer(CDO, Text);
     }
 }
@@ -374,8 +397,8 @@ USEPSepNodeLimitDisqualifier::USEPSepNodeLimitDisqualifier()
     // ★11-30 18:3x 这里的数字只是兜底：真正显示时由 SEPSetNodeLimitText()
     //   每帧按「当前阶段上限」重写 CDO（阶段不同上限不同，5/10/20/25）。
     mDisqfualifyingText = SEPSepLocalize(
-        TEXT("此资源节点已达当前阶段上限"),
-        TEXT("Node limit for this phase reached"));
+        TEXT("此节点数量已达上限"),
+        TEXT("Node count limit reached"));
 }
 
 void ASEPSepNodeHologram::UpdateHologramPlacement(const FHitResult& hitResult)
@@ -420,9 +443,8 @@ void ASEPSepNodeHologram::SEPCheckNodeTypeLimit()
         }
     }
 
-    // ★11-30 18:3x 上限不再固定 25：按玩家已购买的最高 HUB 档位分 4 段放开（5/10/20/25）。
-    const int32 Tier = SEPGetHighestTechTier(GetWorld());
-    const int32 Limit = SEPNodeLimitForTier(Tier);
+    // ★12-01 23:5x 上限按资源类型固定（作者推荐数量表），不分纯度、不随阶段变。
+    const int32 Limit = SEPNodeLimitForKey(Key);
 
     // ★12-01 诊断：每 2 秒打一次计数，确认统计真的在跑（之前 TActorIterator 恒 0）。
     {
@@ -432,8 +454,8 @@ void ASEPSepNodeHologram::SEPCheckNodeTypeLimit()
         {
             LastNodeLimitDiag = NowDiag;
             UE_LOG(LogSEPHologram, Warning,
-                TEXT("[SEPHologram] node limit check: key=%s count=%d limit=%d tier=%d (total scanned=%d)"),
-                *Key.ToString(), Count, Limit, Tier, AllNodes.Num());
+                TEXT("[SEPHologram] node limit check: key=%s count=%d limit=%d (total scanned=%d)"),
+                *Key.ToString(), Count, Limit, AllNodes.Num());
         }
     }
 
@@ -446,8 +468,8 @@ void ASEPSepNodeHologram::SEPCheckNodeTypeLimit()
             SEPNodeLimitDisqAdded = false;
             ResetConstructDisqualifiers();
             UE_LOG(LogSEPHologram, Warning,
-                TEXT("[SEPHologram] node limit released for '%s' (count=%d limit=%d tier=%d)"),
-                *Key.ToString(), Count, Limit, Tier);
+                TEXT("[SEPHologram] node limit released for '%s' (count=%d limit=%d)"),
+                *Key.ToString(), Count, Limit);
         }
         return;
     }
@@ -471,8 +493,8 @@ void ASEPSepNodeHologram::SEPCheckNodeTypeLimit()
             {
                 SEPNodeLimitDisqAdded = true;
                 UE_LOG(LogSEPHologram, Warning,
-                    TEXT("[SEPHologram] node type '%s' at phase limit (%d/%d, tier=%d) -> construction blocked with message"),
-                    *Key.ToString(), Count, Limit, Tier);
+                    TEXT("[SEPHologram] node type '%s' at limit (%d/%d) -> construction blocked with message"),
+                    *Key.ToString(), Count, Limit);
             }
         }
     }
