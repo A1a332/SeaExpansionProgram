@@ -18,6 +18,7 @@
 #include "Templates/TypeHash.h"   // ★11-25 22:45 GetTypeHash / HashCombine（存档种子）
 #include "EngineUtils.h"          // TActorIterator（⚠520140 ABI 下不走接口遍历，改 GetAllActorsOfClass）
 #include "Engine/PostProcessVolume.h"  // APostProcessVolume / FPostProcessSettings
+#include "Components/PostProcessComponent.h"  // ★12-02 21:3x UPostProcessComponent -- 原版水下后处理载体（引擎自动注册进 PostProcessVolumes）
 #include "Engine/DirectionalLight.h"
 #include "Components/DirectionalLightComponent.h"
 #include "Engine/SkyLight.h"
@@ -545,7 +546,9 @@ static bool bFreshSave = false; // ★首次建立存档（无状态文件）⇒
         //   所以这里默认仍给满雾（1.0，保持现状），由 SEP.WaterFog 现场做二分：
         //     · 切成 0 仍青绿 ⇒ 我们的水体也有吸收，可以把雾降下来去掉"双层"；
         //     · 切成 0 变清水无色 ⇒ 吸收全靠雾，必须保留满雾，青绿只能靠雾。
-        static float UnderwaterFogAmount = 0.15f;     // ★11-30 21:3x 1.0 -> 0.15
+        // ★★12-02 21:5x 0.15 -> 0：原版水下**没有额外的雾**，环境雾就是全局天气那一份。
+        //   我们额外提 15% FogMaxOpacity 属于自加的一层，会让水下比原版更糊更青。
+        static float UnderwaterFogAmount = 0.f;       // 0 = 与水上同一份天气雾（原版行为）
         static TWeakObjectPtr<UExponentialHeightFogComponent> FogComp;
         // ★11-25 19:40 ：每个存档独立状态文件。
         //   用 GameState.mReplicatedSessionName（UPROPERTY SaveGame，反射读，不碰FORCEINLINE ABI）作 key。
@@ -7409,6 +7412,139 @@ void USEPEnvironmentSubsystem::CreateWaterVolume(UWorld& World)
         SeaFloorUU, SeaSurfaceUU, WaterHalfExtentUU);
 }
 
+// ★★12-02 21:4x 让**原版水下后处理**真正生效（取代"往玩家相机贴 settings"的自造路线）
+// 【一手依据，引擎源码 E:\Unreal Engine - CSS】
+//   ① `UWorld::AddPostProcessingSettings()` 只遍历 `UWorld::PostProcessVolumes`（World.cpp:10220）；
+//   ② 往这个数组里插的只有两处：`APostProcessVolume::PostRegisterAllComponents()`
+//      与 `UPostProcessComponent::OnRegister()`（UnrealClient.cpp:1674/1680）；
+//   ③ `AFGWaterVolume` 是 APhysicsVolume，**自己不会注册** ⇒ 原版水体的后处理
+//      必然由水体积蓝图里挂的 `UPostProcessComponent` 承载；
+//   ④ `UPostProcessComponent::EncompassesPoint()` 把判定交给 `GetAttachParent()` 的
+//      `UShapeComponent`（内部 `GetSquaredDistanceToCollision`，无碰撞时退 `CalcBounds`），
+//      而 `World.cpp:10160` 传的 SphereRadius=0 ⇒ **只有相机在盒内才满权重**。
+// ⇒ 我们 spawn 的 AFGWaterVolume 上挂「UBoxComponent（整个水域）+ UPostProcessComponent
+//   （原版 BP_WaterPostProcess_Lake 的原始 FPostProcessSettings）」，引擎每帧自己判定、
+//   自己混合。数值、blendable 材质、混合曲线**全部原版**，我们一行都不改。
+//   历史那套"把 settings 抄到玩家相机 + 进出水替换/还原"只是替代品，从这里起只做兜底。
+static TWeakObjectPtr<UPostProcessComponent> GSEPWaterPPComp;
+static TWeakObjectPtr<UBoxComponent>          GSEPWaterPPShape;
+
+static void SEPSetupVanillaWaterPostProcess(AFGWaterVolume* Vol, float TopZ, float BotZ, float HalfXY)
+{
+    if (!Vol || GSEPWaterPPComp.IsValid())
+    {
+        return;
+    }
+
+    // ── ① 取原版水下后处理预设类（与 SEPResolveWaterPostProcess 同一条加载链）
+    UClass* SettingsClass = nullptr;
+    static const TCHAR* PPGuidPaths[] = {
+        TEXT("/Game/FactoryGame/World/Environment/Water/PostProcess/BP_WaterPostProcess_Lake.BP_WaterPostProcess_Lake_C"),
+        TEXT("/Game/FactoryGame/World/Environment/Water/PostProcess/BP_WaterPostProcess_Pond.BP_WaterPostProcess_Pond_C"),
+        TEXT("/Game/FactoryGame/World/Environment/Water/PostProcess/BP_WaterPostProcess_Svamp.BP_WaterPostProcess_Svamp_C"),
+        TEXT("/Game/FactoryGame/World/Environment/Water/PostProcess/BP_WaterPostProcess_SulfurPond.BP_WaterPostProcess_SulfurPond_C"),
+    };
+    for (const TCHAR* Path : PPGuidPaths)
+    {
+        UClass* C = LoadObject<UClass>(nullptr, Path);
+        if (C && C->IsChildOf(UFGSharedPostProcessSettings::StaticClass()))
+        {
+            SettingsClass = C;
+            break;
+        }
+    }
+    if (!SettingsClass)
+    {
+        UE_LOG(LogSEPEnv, Warning,
+            TEXT("[SEPWaterPP] volume setup: no vanilla water PP blueprint -> volume post process skipped"));
+        return;
+    }
+
+    UObject* CDO = SettingsClass->GetDefaultObject();
+    FStructProperty* SP =
+        FindFProperty<FStructProperty>(SettingsClass, TEXT("mPostProcessSettings"));
+    if (!CDO || !SP)
+    {
+        UE_LOG(LogSEPEnv, Warning, TEXT("[SEPWaterPP] volume setup: %s has no mPostProcessSettings"),
+            *SettingsClass->GetName());
+        return;
+    }
+    const FPostProcessSettings Raw = *SP->ContainerPtrToValuePtr<FPostProcessSettings>(CDO);
+    float Weight = 1.f;
+    if (FFloatProperty* WP = FindFProperty<FFloatProperty>(SettingsClass, TEXT("mBlendWeight")))
+    {
+        Weight = WP->GetPropertyValue_InContainer(CDO);
+    }
+    Weight = FMath::Clamp(Weight <= 0.f ? 1.f : Weight, 0.f, 1.f);
+
+    // ── ② 判定盒：覆盖 水面..海床、XY 全水域。**NoCollision**（只是几何包围盒），
+    //   不挡任何 trace、不参与物理；UPostProcessComponent 用 CalcBounds 就能算距离。
+    //
+    // ★★12-02 21:4x 实测踩坑（日志 `enabled=0`）：`UPostProcessComponent::GetProperties()`
+    //   的 `bIsEnabled = bEnabled && ShouldRender()`，而 `USceneComponent::ShouldRender()`
+    //   要求 `!Owner->IsHidden()`；`ABrush::ABrush()` 构造里 **`SetHidden(true)`**
+    //   ⇒ 挂在 AFGWaterVolume 上的组件**永远** enabled=false。
+    //   ⇒ 载体换成独立空 actor（AActor 默认不隐藏），Box/PPC 都挂它，不挂水体积。
+    UWorld* World = Vol->GetWorld();
+    if (!World)
+    {
+        return;
+    }
+    const float HalfZ = FMath::Max(100.f, (TopZ - BotZ) * 0.5f);
+    const float MidZ = (TopZ + BotZ) * 0.5f;
+
+    FActorSpawnParameters HostParams;
+    HostParams.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+    HostParams.ObjectFlags |= RF_Transient;
+    AActor* Host = World->SpawnActor<AActor>(
+        AActor::StaticClass(), FTransform(FRotator::ZeroRotator, FVector(0.f, 0.f, MidZ)), HostParams);
+    if (!Host)
+    {
+        UE_LOG(LogSEPEnv, Warning, TEXT("[SEPWaterPP] volume setup: PP host actor spawn FAILED"));
+        return;
+    }
+    Host->SetActorHiddenInGame(false);   // 关键：owner 不能 hidden，否则 ShouldRender=false
+
+    UBoxComponent* Shape = NewObject<UBoxComponent>(Host, TEXT("SEP_WaterPPShape"));
+    if (!Shape)
+    {
+        return;
+    }
+    Shape->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+    Shape->SetGenerateOverlapEvents(false);
+    Shape->SetCanEverAffectNavigation(false);
+    Shape->SetHiddenInGame(true);
+    Host->SetRootComponent(Shape);
+    Shape->RegisterComponent();
+    Shape->SetBoxExtent(FVector(HalfXY, HalfXY, HalfZ), false);
+    Shape->SetWorldLocation(FVector(0.f, 0.f, MidZ));
+
+    // ── ③ 后处理组件：settings 原封不动抄自原版 CDO（含 2 个 blendable 材质）。
+    UPostProcessComponent* PPC =
+        NewObject<UPostProcessComponent>(Host, TEXT("SEP_WaterPostProcess"));
+    if (!PPC)
+    {
+        return;
+    }
+    PPC->SetupAttachment(Shape);         // EncompassesPoint 认 attach parent 的 shape
+    PPC->bUnbound = false;               // 必须 bounded，否则全图生效
+    PPC->bEnabled = true;
+    PPC->BlendWeight = Weight;
+    PPC->BlendRadius = 100.f;            // 盒内 Distance=0 ⇒ 权重恒为 BlendWeight
+    PPC->Priority = 10.f;                // 高于地图里的全局/区域 PPV，保证水下覆盖
+    PPC->Settings = Raw;
+    PPC->RegisterComponent();            // OnRegister -> World->InsertPostProcessVolume(this)
+
+    GSEPWaterPPComp = PPC;
+    GSEPWaterPPShape = Shape;
+
+    UE_LOG(LogSEPEnv, Warning,
+        TEXT("[SEPWaterPP] ★volume post process ready: class=%s blend=%.2f blendables=%d "
+             "| box z %.0f..%.0f halfXY=%.0f (no collision)"),
+        *SettingsClass->GetName(), Weight, Raw.WeightedBlendables.Array.Num(),
+        BotZ, TopZ, HalfXY);
+}
+
 void USEPEnvironmentSubsystem::CreateVanillaWaterVolume(UWorld& World)
 {
     // 报原版建造【抽水站】放不了。
@@ -7547,6 +7683,9 @@ void USEPEnvironmentSubsystem::CreateVanillaWaterVolume(UWorld& World)
             TEXT("[SEPEnv] water surface box cached (BuildGun=Ignore default; pump hologram toggles to Block)"));
     }
 
+    // ★12-02 21:4x 原版水下后处理载体（引擎自己注册/判定/混合，见函数头注释）。
+    SEPSetupVanillaWaterPostProcess(Vol, SeaSurfaceUU, SeaFloorUU, WaterHalfExtentUU);
+
     UE_LOG(LogSEPEnv, Warning,
         TEXT("[SEPEnv] vanilla AFGWaterVolume ready at z=%.0f (class=%s, box=%s, "
              "surface top=%.0f uu, blocks BuildGun only) -> water pump placement should work"),
@@ -7655,13 +7794,17 @@ static void SEPBuildUnderwaterPPSettings()
 {
     GSEPWaterPPSettings = GSEPWaterPPRaw;
 
-    // ★12-02 09:4x 水下整片灰白的根因：原版 BP_WaterPostProcess_Lake 自带 2 个 blendable
-    //   材质（为浅水湖设计），在 SEP 深海 + 白天强光下渲染出来就是整片灰白。
-    //   原版 grading 全中性（gain/gamma/tint 全 1.0），水色根本不靠它 ⇒ 那 2 个 blendable
-    //   就是唯一染色源，而它们染出来是灰的。清掉，改用 SceneColorTint 做青绿。
-    GSEPWaterPPSettings.WeightedBlendables.Array.Empty();
-    GSEPWaterPPSettings.bOverride_SceneColorTint = true;
-    GSEPWaterPPSettings.SceneColorTint = FColor(120, 210, 200, 255);   // 乘性青绿（≈0.47,0.82,0.78）
+    // ★★12-02 21:4x 撤回全部"魔改"，原样使用原版 BP_WaterPostProcess_Lake。
+    //   历史（已全部作废）：
+    //     · `WeightedBlendables.Array.Empty()` —— 上一版判断"2 个 blendable 材质渲成灰白"，
+    //       于是把它们清掉、改用 SceneColorTint(120,210,200) 手动染青绿；
+    //     · `ColorGain ×1.7` 提亮（深海太黑）；
+    //     · `Bloom ×0.55` 压过曝。
+    //   这些全是**替代品**：原版水下那种青绿+模糊+暗角正是那 2 个 blendable 材质给的，
+    //   把它们删了就等于把原版扔掉再自己调色 —— 出来的必然"不是原版"。
+    //   现在：raw 原封不动（含 2 个 blendable / 原版 Bloom 100 / 原版所有 bOverride 状态），
+    //   只保留 SEP.Water 的 gain/bloom 口子，默认 1.0 = 无操作。
+    //   ⚠️ 所以 Gain/Bloom 这两个 clamp 现在只是"可选微调"，默认值下不改变任何字段。
 
     const float Gain = FMath::Clamp(GSEPUnderwaterColorGain, 1.f, 2.5f);
     GSEPWaterPPSettings.bOverride_ColorGain = true;
@@ -7717,13 +7860,10 @@ static constexpr float GSEPWaterHysteresisUU = 60.f;   // 0.6m 缓冲带（Pawn/
 //   且 Pawn 每帧上下游几厘米就穿越滞回带 ⇒ target 每帧 0/1 翻转、权重卡在 0.4~0.7
 //   半罩。GSEPWetState 从此只表示**相机在水下**。
 static constexpr float GSEPCamSubmergeUU = 20.f;       // 相机低于水面 20uu(2cm) 才算水下
-static constexpr float GSEPCamStateHoldSec = 0.25f;    // 状态要连续稳定 0.25s 才切换（去抖）
-static bool  GSEPWetState = false;        // ★相机在水下（稳定后）；驱动 PP/FOV/雾
+static bool  GSEPWetState = false;        // ★相机在水下；驱动 PP/FOV/雾
 static bool  GSEPSwimState = false;       // ★12-02 01:2x Pawn 是否在游泳体积（独立！绝不写 GSEPWetState）
-static bool  GSEPCamStateCand = false;    // 稳定计时中的候选状态
-static float GSEPCamStateHold = 0.f;      // 候选状态已持续的时间
-static float GSEPCamAboveAcc = 0.f;       // ★12-02 01:3x 相机在水面上方的累计时间（不要求连续，防沉浮拖出水）
-static float GSEPWetBlend = 0.f;          // 水下后处理当前实际权重（插值用）
+static float GSEPCamAboveAcc = 0.f;       // 本帧进/出水判定用（保留给诊断与清零）
+static float GSEPWetBlend = 0.f;          // 水下后处理当前权重（★12-02 21:1x 不再插值，恒等于目标权重）
 static TWeakObjectPtr<UWorld> GSEPWetWorld;
 
 static void SEPResolveWaterPostProcess()
@@ -7871,8 +8011,6 @@ void USEPEnvironmentSubsystem::UpdateWaterState(APawn* Pawn)
         GSEPWetWorld = World;
         GSEPWetState = false;
         GSEPSwimState = false;
-        GSEPCamStateCand = false;
-        GSEPCamStateHold = 0.f;
         GSEPCamAboveAcc = 0.f;
         GSEPWetBlend = 0.f;
         Cycle::bUnderwaterFogBoost = false;
@@ -7909,81 +8047,39 @@ void USEPEnvironmentSubsystem::UpdateWaterState(APawn* Pawn)
         }
     }
 
-    // ── ② 相机水下判定：用**相机实际位置**，2cm 阈值 + 0.25s 稳定去抖。
-    //   ★11-30 15:2x 这一段是"出水后颜色不退 / 一整屏发灰"的真正修法：
-    //   旧版 ① 的 GSEPWetState 同时驱动 PP/雾/FOV，而 Pawn 在水面游泳时 Z 每帧抖动
-    //   ⇒ 状态 0↔1 反复翻（日志 5 次翻转/20s）⇒ 权重卡半罩。现在 ① 只管游泳，
-    //   ② 用相机判定，不受 Pawn 浮动影响，且必须连续 0.25s 一致才切换。
+    // ── ② 相机水下判定：用**相机实际位置** + 水面 ±0.6m 空间滞回，当帧生效。
+    //   ★12-02 21:1x 不再做时间去抖（旧版 0.25s 稳定 + 0.3s 累计超时已删）。
     FVector CamLoc = P;
     if (APlayerCameraManager* PCM0 = UGameplayStatics::GetPlayerCameraManager(World, 0))
     {
         CamLoc = PCM0->GetCameraLocation();
     }
     {
-        // ★12-01 18:1x ⇒ 去抖**两侧都做**（原来只做进水一侧）：
-        //   · 旧版出水 = 相机一升到水面-2cm 就瞬间 OUT ⇒ 玩家在水面游动时相机反复冒头，
-        //     PP 淡入到一半被硬切还原、水下染色永远建立不起来
-        //     （12-01 截图 RGB(116,124,137) 灰白、日志 camZ 97758→100015 就是证据）。
-        //   · 现在：进水沉到水面下 0.6m 保持 0.2s → 正式进水；
-        //           出水浮到水面**以上 0.6m** 保持 0.2s → 正式出水；
-        //           中间缓冲带（水面 ±0.6m）维持原状态 ⇒ 水面附近浮动不再反复切。
+        // 中间缓冲带（水面 ±0.6m）维持原状态 ⇒ 相机贴着水面浮动时不会来回切；
+        // 一旦越过缓冲带走满 0.6m 就立即翻转，不做任何时间等待。
         const bool bCamInBounds =
             CamLoc.Z > SeaFloorUU
             && FMath::Abs(CamLoc.X) < WaterHalfExtentUU
             && FMath::Abs(CamLoc.Y) < WaterHalfExtentUU;
         const bool bCamFarAbove = !bCamInBounds || (CamLoc.Z > SeaSurfaceUU + GSEPWaterHysteresisUU);
         const bool bCamDeep = bCamInBounds && (CamLoc.Z < SeaSurfaceUU - GSEPWaterHysteresisUU);
-        // 候选状态用 GSEPCamStateCand 表示"当前计时对应的目标值"。
-        // 进入某方向时：若当前候选≠目标，重置计时并改候选；否则继续累加。
+        // ★★12-02 21:1x 去掉"延迟渐变"（用户质疑：水下相机为什么要延迟渐变）
+        //   旧版在这里叠了三件套：0.25s 状态去抖 + 0.3s 累计超时 + 0.2s 权重插值。
+        //   代价是 blend weight 会长时间停在中间值（日志实测卡 0.4~0.7），
+        //   水下后处理只罩一两成 ⇒ 半透明青绿混着亮场景 = 整片灰白
+        //   （12-01 截图 RGB(116,124,137) 就是这么来的，不是"水下颜色不对"）。
+        //   ⇒ 现在只保留**空间滞回**（水面 ±0.6m 缓冲带），状态当帧翻转：
+        //     要么全开、要么全关，物理上不存在"半罩灰"。
         if (bCamDeep)
         {
-            const bool bTarget = true;
-            if (GSEPCamStateCand != bTarget)
-            {
-                GSEPCamStateCand = bTarget;
-                GSEPCamStateHold = 0.f;
-            }
-            GSEPCamStateHold += World->GetDeltaSeconds();
-            GSEPCamAboveAcc = 0.f;         // 进水时清零"累计在水面上方"计时
-            if (!GSEPWetState && GSEPCamStateHold >= GSEPCamStateHoldSec)
-            {
-                GSEPWetState = true;       // 沉满 0.2s 才正式进水
-            }
+            GSEPWetState = true;
+            GSEPCamAboveAcc = 0.f;
         }
         else if (bCamFarAbove)
         {
-            const bool bTarget = false;
-            if (GSEPCamStateCand != bTarget)
-            {
-                GSEPCamStateCand = bTarget;
-                GSEPCamStateHold = 0.f;
-            }
-            const float Dt = World->GetDeltaSeconds();
-            GSEPCamStateHold += Dt;
-            GSEPCamAboveAcc += Dt;         // ★12-02 01:3x 累计在水面上方（不要求连续）
-            // 连续满 0.25s **或** 累计满 0.3s（沉浮时连续计时反复归零，靠累计兜底）
-            // ⇒ 正式出水。防止玩家上下游动时被拖在水下状态 10 秒、画面灰白/错挂水下效。
-            if (GSEPWetState
-                && (GSEPCamStateHold >= GSEPCamStateHoldSec || GSEPCamAboveAcc >= 0.3f))
-            {
-                GSEPWetState = false;
-                GSEPCamAboveAcc = 0.f;
-            }
+            GSEPWetState = false;
         }
-        else
-        {
-            // 缓冲带：维持原状态。★12-02 01:3x 相机在水面以上（哪怕没到 +0.6m）
-            //   也累计"上方时间"，沉浮时靠累计超时兜底出水。
-            if (CamLoc.Z > SeaSurfaceUU)
-            {
-                GSEPCamAboveAcc += World->GetDeltaSeconds();
-                if (GSEPWetState && GSEPCamAboveAcc >= 0.3f)
-                {
-                    GSEPWetState = false;
-                    GSEPCamAboveAcc = 0.f;
-                }
-            }
-        }
+        // 缓冲带（水面 ±0.6m）：维持原状态，防相机贴着水面浮动时来回切。
     }
     // ★11-29 16:58 把"水下"状态同步给雾（水下恢复满雾 ⇒ 青绿回来，见 bUnderwaterFogBoost）。
     Cycle::bUnderwaterFogBoost = GSEPWetState;
@@ -8000,6 +8096,26 @@ void USEPEnvironmentSubsystem::UpdateWaterState(APawn* Pawn)
             P.X, P.Y, P.Z, SeaSurfaceUU, SeaFloorUU, WaterHalfExtentUU,
             bInWater ? 1 : 0, WaterVolume ? 1 : 0,
             Root->GetPhysicsVolume() ? *Root->GetPhysicsVolume()->GetName() : TEXT("null"));
+
+        // ★12-02 21:5x 原版水下后处理命中判定（引擎自己算，我们只读）
+        {
+            float VolDist = -1.f;
+            const bool bVolHit = GSEPWaterPPComp.IsValid()
+                && GSEPWaterPPComp->EncompassesPoint(CamLoc, 0.f, &VolDist);
+            FPostProcessVolumeProperties Props{};
+            if (GSEPWaterPPComp.IsValid())
+            {
+                Props = GSEPWaterPPComp->GetProperties();
+            }
+            UE_LOG(LogSEPEnv, Warning,
+                TEXT("[SEPWaterPP] volume post: comp=%d hit=%d dist=%.0f blend=%.2f blendables=%d "
+                     "enabled=%d unbound=%d prio=%.1f camZ=%.0f surf=%.0f"),
+                GSEPWaterPPComp.IsValid() ? 1 : 0, bVolHit ? 1 : 0, VolDist,
+                GSEPWaterPPComp.IsValid() ? GSEPWaterPPComp->BlendWeight : -1.f,
+                GSEPWaterPPComp.IsValid() ? GSEPWaterPPComp->Settings.WeightedBlendables.Array.Num() : -1,
+                Props.bIsEnabled ? 1 : 0, Props.bIsUnbound ? 1 : 0, Props.Priority,
+                CamLoc.Z, SeaSurfaceUU);
+        }
 
         // ★11-30 15:10 青绿染色兜底：地图里那块带 tint 的空间体积权重随时可能被别的
         //   逻辑/重载写回 1.0。
@@ -8091,17 +8207,13 @@ void USEPEnvironmentSubsystem::UpdateWaterState(APawn* Pawn)
     }
 
     // ★11-29 02:30 水下相机视野：平滑插值到水下FOV(65)/恢复原版。
+    // ★★12-02 21:5x **撤掉水下 FOV 收窄**：在原版湖泊水体里下水，FOV 完全不变
+    //   （原版没有任何水下 FOV 逻辑）。我们自己收窄到 65° 是最显眼的"不是原版"之一。
+    //   ⇒ 现在只记录一次原始 FOV，之后不再动；保留变量供 SEP.Water 诊断用。
     if (APlayerCameraManager* CM = UGameplayStatics::GetPlayerCameraManager(World, 0))
     {
-        const float CurFOV = CM->GetFOVAngle();
-        if (SEPWaterFOV < 0.f) { SEPWaterFOV = CurFOV; }   // 首次记录原版FOV
-        const float TargetFOV = GSEPWetState ? 65.f : SEPWaterFOV;
-        if (FMath::Abs(CurFOV - TargetFOV) > 0.15f)
-        {
-            const float NewFOV = FMath::FInterpTo(CurFOV, TargetFOV,
-                World->GetDeltaSeconds(), 2.5f);
-            CM->SetFOV(NewFOV);
-        }
+        if (SEPWaterFOV < 0.f) { SEPWaterFOV = CM->GetFOVAngle(); }   // 仅记录原版FOV
+        SEPWaterFOVCur = CM->GetFOVAngle();
     }
 
     // ★11-29 06:35 水下相机色（原版数值）：进水贴原版水下后处理，出水还原相机原值。
@@ -8117,7 +8229,8 @@ void USEPEnvironmentSubsystem::UpdateWaterState(APawn* Pawn)
             Cam = Pawn->FindComponentByClass<UCameraComponent>();
             GSEPWaterPPCam = Cam;
         }
-        const bool bWantPP = GSEPWetState && GSEPWaterPPValid;
+        const bool bWantPP = GSEPWetState && GSEPWaterPPValid
+            && !GSEPWaterPPComp.IsValid();   // ★12-02 21:4x 原版体积已接管 ⇒ 绝不再贴相机（否则叠两遍）
         if (Cam)
         {
             if (bWantPP && !GSEPWaterPPApplied)
@@ -8132,7 +8245,7 @@ void USEPEnvironmentSubsystem::UpdateWaterState(APawn* Pawn)
                 GSEPCamPPBackupWeight = Cam->PostProcessBlendWeight;
                 Cam->PostProcessSettings = GSEPWaterPPSettings;
                 GSEPWaterPPApplied = true;
-                GSEPWetBlend = 0.f;   // 从透明开始淡入
+                GSEPWetBlend = GSEPWaterPPWeight;   // ★12-02 21:1x 不再从 0 淡入，直接满权重
                 // ★11-30 15:08 肥鱼："打印 weight，出水那下多半没收到 exit"。
                 //   备份本身就带 tint/blendables 的话，出水"还原"等于把染色装回去 —— 这里把备份摊开。
                 UE_LOG(LogSEPEnv, Warning,
@@ -8174,21 +8287,12 @@ void USEPEnvironmentSubsystem::UpdateWaterState(APawn* Pawn)
                 }
                 else
                 {
-                const float TargetW = GSEPWaterPPWeight;
-                // 进水淡入（0.2s 左右）：出水已经硬切，这里只负责"别一猛子变青"。
-                GSEPWetBlend = FMath::FInterpTo(GSEPWetBlend, TargetW,
-                    World->GetDeltaSeconds(), 8.f);
-                // 每 0.5s 打一次实际权重，直接看它有没有到 1。
-                static double GSEPLastWetTrace = -100.0;
-                if (World->GetTimeSeconds() - GSEPLastWetTrace > 0.5)
-                {
-                    GSEPLastWetTrace = World->GetTimeSeconds();
-                    UE_LOG(LogSEPEnv, Warning,
-                        TEXT("[SEPWaterPP] trace cam='%s' w=%.3f target=%.2f camUnder=%d camW=%.3f pawnInWater=%d camZ=%.0f surf=%.0f"),
-                        *Cam->GetName(), GSEPWetBlend, TargetW, bWantPP ? 1 : 0,
-                        Cam->PostProcessBlendWeight, bInWater ? 1 : 0, CamLoc.Z, SeaSurfaceUU);
-                }
-                // ★11-30 08:50 SEP.Water 现场调参后立刻重挂，不打断淡入淡出、不用重进图。
+                // ★★12-02 21:1x 进水也**不做插值**：直接满权重。
+                //   理由同状态机：任何"中间权重"都会让水下后处理半罩，
+                //   半透青绿叠亮场景 = 灰白（这就是你截图里那片灰）。
+                //   原版水体体积本身就是硬切，跟着原版走反而不违和。
+                GSEPWetBlend = GSEPWaterPPWeight;
+                // ★11-30 08:50 SEP.Water 现场调参后立刻重挂，不用重进图。
                 if (GSEPWaterPPTuningDirty)
                 {
                     SEPBuildUnderwaterPPSettings();
