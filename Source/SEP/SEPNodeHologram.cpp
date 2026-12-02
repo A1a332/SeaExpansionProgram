@@ -9,6 +9,7 @@
 #include "Components/StaticMeshComponent.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
+#include "Materials/MaterialInstanceDynamic.h"   // ★12-02 12:4x 运行时调 HoloTiling（零 cook）
 #include "GameFramework/Character.h"                    // ACharacter（取玩家脚下真实地面）
 #include "GameFramework/CharacterMovementComponent.h"   // UCharacterMovementComponent::CurrentFloor
 #include "GameFramework/PlayerController.h"             // APlayerController::GetPawn()
@@ -701,6 +702,47 @@ void ASEPSepNodeHologram::SEPForceHoloMaterialOnOwnMesh(EHologramMaterialState s
     const bool bInvalid = (state != EHologramMaterialState::HMS_OK);
 
     UMaterialInterface* InvalidMat = Cast<UMaterialInterface>(mInvalidPlacementMaterial.Get());
+    // ★12-02 12:4x 用原版 Hologram_Red_Inst 的运行时 MID，把 HoloTiling 调低适配石堆 UV。
+    //   一手（UE Python dump 原版材质）：红全息条纹 = LineTexture(GradientLine) ×
+    //   HoloTiling=180 作用于网格 UV。原版机器网格 UV 规整 → 深红扫描线；
+    //   SEP 石堆 UV 不同 → 180 倍采出来糊成粉红实心。这里用 MID 只改 HoloTiling，
+    //   其余（ScanLineColor/Color/MaxOpacity）全保留原版，视觉对齐原版。
+    //   ★零 cook：运行时建 MID，不依赖新材质资产。
+    {
+        static TWeakObjectPtr<UMaterialInstanceDynamic> CachedSEPHoloRedMID;
+        static bool bTriedSEPHoloRed = false;
+        if (!bTriedSEPHoloRed)
+        {
+            bTriedSEPHoloRed = true;
+            if (UMaterialInterface* BaseMat = LoadObject<UMaterialInterface>(nullptr,
+                    TEXT("/Game/FactoryGame/Equipment/BuildGun/Material/Hologram_Red_Inst.Hologram_Red_Inst")))
+            {
+                UMaterialInstanceDynamic* MID = UMaterialInstanceDynamic::Create(BaseMat, this,
+                    TEXT("SEPHoloRedTuned"));
+                if (MID)
+                {
+                    // ★12-02 13:2x 把原版"蓝→红"里的正红搬过来：
+                    //   原版 Hologram_Red_Inst 有两个红——Color=(0.415,0,0.022) 偏粉（石堆单层
+                    //   半透明显示的就是它）、ScanLineColor=(1,0,0.005) 纯深红（条纹线用）。
+                    //   石堆是大块实心，粉红 Color 盖过深红条纹 ⇒ 把 Color 也换成纯深红，
+                    //   并提不透明度，让石堆显出原版那种"材料不足"的正红。
+                    MID->SetScalarParameterValue(TEXT("HoloTiling"), 30.f);
+                    MID->SetVectorParameterValue(TEXT("Color"), FLinearColor(1.f, 0.f, 0.005f, 1.f));
+                    MID->SetVectorParameterValue(TEXT("ScanLineColor"), FLinearColor(1.f, 0.f, 0.005f, 1.f));
+                    MID->SetScalarParameterValue(TEXT("MaxOpacity"), 0.8f);
+                    MID->SetScalarParameterValue(TEXT("LineOpacity"), 0.5f);
+                    CachedSEPHoloRedMID = MID;
+                }
+            }
+            UE_LOG(LogSEPHologram, Warning,
+                TEXT("[SEPHologram] SEP holo-red MID %s (HoloTiling 180->30)"),
+                CachedSEPHoloRedMID.IsValid() ? TEXT("created") : TEXT("FAILED, fallback to vanilla"));
+        }
+        if (UMaterialInstanceDynamic* MID = CachedSEPHoloRedMID.Get())
+        {
+            InvalidMat = MID;
+        }
+    }
     UMaterialInterface* HoloFallback = Cast<UMaterialInterface>(mValidPlacementMaterial.Get());
 
     // 主节点网格 + 氮气的卫星预览网格都要刷（ ：
