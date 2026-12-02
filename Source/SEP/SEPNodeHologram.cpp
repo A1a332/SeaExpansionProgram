@@ -9,7 +9,6 @@
 #include "Components/StaticMeshComponent.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
-#include "Materials/MaterialInstanceDynamic.h"   // ★12-02 12:4x 运行时调 HoloTiling（零 cook）
 #include "GameFramework/Character.h"                    // ACharacter（取玩家脚下真实地面）
 #include "GameFramework/CharacterMovementComponent.h"   // UCharacterMovementComponent::CurrentFloor
 #include "GameFramework/PlayerController.h"             // APlayerController::GetPawn()
@@ -18,6 +17,7 @@
 #include "FGRecipe.h"
 #include "UObject/UObjectGlobals.h"
 #include "Misc/FileHelper.h"                  // FFileHelper::LoadFileToString（节点倍率 txt）
+#include "Containers/Ticker.h"                  // FTSTicker（帧末兜底刷 stencil）
 #include "Misc/Paths.h"                       // FPaths::ProjectSavedDir
 
 #include "SEPNodeBuildable.h"                   // AFGSEPNodeBuildable（打中自己节点的例外）
@@ -618,8 +618,8 @@ bool ASEPSepNodeHologram::IsValidHitResult(const FHitResult& hitResult) const
 
 namespace
 {
-    // ★12-02 15:0x 肥鱼第2步诊断：原版 Hologram_Red_Inst 直贴标记
-    static TWeakObjectPtr<UMaterialInterface> GSEPRawRedMat;
+    // ★12-02 18:3x 帧末兜底刷材质用的当前全息图（玩家手上同时只有一个）。
+    static TWeakObjectPtr<class ASEPSepNodeHologram> GSEPHoloTickerOwner;
 
     // ★12-02 10:2x 缺材料红色：读原版 mPlacementMaterialState（UPROPERTY，含成本校验）。
     //   一手：FGHologram.h:283 注释 "SetPlacementMaterialState is updated when calling
@@ -645,18 +645,38 @@ namespace
         }
         return EHologramMaterialState::HMS_OK;
     }
+
 }
 
 void ASEPSepNodeHologram::PostHologramPlacement(const FHitResult& hitResult, bool callForChildren)
 {
+    // ★12-02 21:0x 帧末兜底：原版 ValidatePlacementAndCost 是直接 SetMaterial（声明里写明，
+    //   绕过虚函数 SetMaterialState），而且跑在 actor tick 之后 ⇒ custom depth/stencil 可能在它
+    //   之后被改。挂一个 CoreTicker（game thread 末尾、渲染之前）重走一次 SetMaterialState，
+    //   保证缺材料那一帧的 stencil 一定是原版 invalid 值（红色后处理正是靠它）。
+    {
+        static bool GSEPHoloTickerBound = false;
+        if (!GSEPHoloTickerBound)
+        {
+            GSEPHoloTickerBound = true;
+            GSEPHoloTickerOwner = this;
+            FTSTicker::GetCoreTicker().AddTicker(
+                FTickerDelegate::CreateLambda([](float) -> bool
+                {
+                    if (ASEPSepNodeHologram* H = GSEPHoloTickerOwner.Get())
+                    {
+                        H->SetMaterialState(SEPGetPlacementMaterialStateReflected(H));
+                    }
+                    return true;
+                }));
+        }
+        GSEPHoloTickerOwner = this;
+    }
+
     Super::PostHologramPlacement(hitResult, callForChildren);
     SEPApplyRecipeMesh();
 
-    // ：需要修全息投影——不能只依赖原版 SetMaterialState
-    // 来给我们的自建网格上材质（它只扫自己认识的组件）。这里每帧兜底刷一次，
-    // 内部有材质没变就不设的短路，不会每帧重建渲染状态。
-    // ★12-02 10:2x 每帧兜底刷材质读反射的 mPlacementMaterialState（含成本校验），
-    //   缺材料时持续红色，不再被 GetHologramMaterialState() 刷回青蓝。
+    // 每帧按反射读到的 mPlacementMaterialState（含成本校验）刷一次 stencil。
     SEPForceHoloMaterialOnOwnMesh(SEPGetPlacementMaterialStateReflected(this));
 
     // ：卫星布局的归属位置要跟着全息图走。
@@ -687,115 +707,25 @@ void ASEPSepNodeHologram::SetMaterialState(EHologramMaterialState state)
 
 void ASEPSepNodeHologram::SEPForceHoloMaterialOnOwnMesh(EHologramMaterialState state)
 {
-    // 最终（：全息预览，和矿点实体对不对，的两者都一致）：
+    // ★★12-02 21:0x 定稿（用户实测通过：缺材料全息 = 原版红色，含密集横纹）
     //
-    // 前几轮在实体样子和全息那种样子之间来回摆，是因为没把两件事拆开：
-    // ① **网格本体的材质** —— 决定看起来是不是同一个东西；
-    // ② **custom depth + stencil** —— 决定有没有原版那种全息高亮描边。
-    // 两件事完全可以同时满足：
-    // · 能建时：网格用**和实体同一份**资源原生材质（SEPHoloMaterials），
-    // 观感 = 放下去以后的样子，一点都不差；
-    // · 不能建时：换成 mInvalidPlacementMaterial（红/橙全息），一眼看出摆不了；
-    // · 两种情况都常开 custom depth + 写 stencil ⇒ 全息高亮描边一直都在。
-    // 为什么之前看着不像同一个东西：`mValidPlacementMaterial` 是半透明全息材质，
-    // 背面的石片也一起透出来，轮廓还带发光，于是同一个网格在预览里显得又大又鼓，
-    // 放下去（原生材质、不透明、有阴影）就显得又扁又小 —— 差别全在材质，不在几何。
-    // （几何一致性已在里核对：全息 `meshRelLoc=V(Z=39.02) meshScale=0.70`，
-    // 实体 `meshRelLoc=V(Z=39.02) meshScale=0.70`，同一个 `SEPFindNodeVisual`。）
+    //   **红色的真正来源是原版 custom depth stencil 后处理，不是网格材质。**
+    //   一手铁证（FactoryGame.log）：
+    //     customDepth=1 stencil=6（OC_INVALIDHOLOGRAM）
+    //     slots [0]want=MID_Hologram_Red_Inst... actual=MI_ResourceNode_Stone_Blocks
+    //   ⇒ 我们 Set 上去的全息材质一直被原版顶掉（actual 永远是节点原生材质），
+    //     而画面正是原版那种半透明红 + 密集横纹。
+    //   ⇒ 此前所有"把红材质不透明度拉满 / 清 EdgeGlow / 开扫描线 / 换 LineTexture"的方向
+    //     全部无效，因为改的是根本没参与渲染的那个材质。
+    //
+    //   正确做法只有两件事：
+    //     ① 网格保持节点原生材质（SEPApplyRecipeMesh 已设 = 放下去的样子）；
+    //     ② custom depth + stencil 永远开着，红/蓝由原版后处理自己算。
+    //   警告：**绝不能**在这里 SetMaterial 全息材质，那会把原版红色冲成灰粉（6 轮教训）。
     const bool bInvalid = (state != EHologramMaterialState::HMS_OK);
 
-    UMaterialInterface* InvalidMat = Cast<UMaterialInterface>(mInvalidPlacementMaterial.Get());
-    // ★12-02 14:3x 肥鱼诊断指令：别手动 NewObject 建 MID、别改任何参数。
-    //   直接用原版 mInvalidPlacementMaterial（经 CreateDynamicMaterialInstance），
-    //   网格形状已证明和 Robb 是同一份 ⇒ 若还粉，就 dump 参数逐项对比。
-    //   ★同时打印两边材质路径，验证肥鱼的"压根不是一个材质"猜测。
-    {
-        static TWeakObjectPtr<UMaterialInstanceDynamic> CachedSEPHoloRedMID;
-        static bool bTriedSEPHoloRed = false;
-        if (!bTriedSEPHoloRed)
-        {
-            bTriedSEPHoloRed = true;
-            UMaterialInterface* BaseMat = Cast<UMaterialInterface>(mInvalidPlacementMaterial.Get());
-            UE_LOG(LogSEPHologram, Warning,
-                TEXT("[SEPHoloRed] mInvalidPlacementMaterial=%s | path=%s"),
-                BaseMat ? *BaseMat->GetName() : TEXT("NULL"),
-                BaseMat ? *BaseMat->GetPathName() : TEXT("NULL"));
 
-            // 清单 1：Hologram_Red_Inst（我一直在 LoadObject 的那个）
-            if (UMaterialInterface* RedInst = LoadObject<UMaterialInterface>(nullptr,
-                    TEXT("/Game/FactoryGame/Equipment/BuildGun/Material/Hologram_Red_Inst.Hologram_Red_Inst")))
-            {
-                UE_LOG(LogSEPHologram, Warning, TEXT("[SEPHoloRed] Hologram_Red_Inst=%s"), *RedInst->GetPathName());
-                // dump 标量参数
-                static const TCHAR* ScalarKeys[] = {
-                    TEXT("HoloTiling"), TEXT("MaxOpacity"), TEXT("LineOpacity"),
-                    TEXT("MinOpacity"), TEXT("LineOpacity"), TEXT("Darken"), TEXT("ColorShift") };
-                for (const TCHAR* K : ScalarKeys)
-                {
-                    float V = -999.f;
-                    if (RedInst->GetScalarParameterValue(FMaterialParameterInfo(K), V))
-                    {
-                        UE_LOG(LogSEPHologram, Warning, TEXT("[SEPHoloRed] RedInst scalar %s=%.3f"), K, V);
-                    }
-                }
-                static const TCHAR* VecKeys[] = { TEXT("Color"), TEXT("ScanLineColor"), TEXT("EdgeGlowColor") };
-                for (const TCHAR* K : VecKeys)
-                {
-                    FLinearColor V;
-                    if (RedInst->GetVectorParameterValue(FMaterialParameterInfo(K), V))
-                    {
-                        UE_LOG(LogSEPHologram, Warning,
-                            TEXT("[SEPHoloRed] RedInst vector %s=(%.3f,%.3f,%.3f)"),
-                            K, V.R, V.G, V.B);
-                    }
-                }
-            }
-
-            // ★12-02 15:0x 肥鱼第1步：追 Parent 链，判 bodyMat 那个材质的真身。
-            //   把 mInvalidPlacementMaterial 的父类一层层打出来，看是不是 Hologram_Red_Inst。
-            if (BaseMat)
-            {
-                UMaterialInterface* Walk = BaseMat;
-                for (int32 Depth = 0; Walk && Depth < 6; ++Depth)
-                {
-                    UE_LOG(LogSEPHologram, Warning,
-                        TEXT("[SEPHoloRed] parentChain[%d]=%s"), Depth, *Walk->GetPathName());
-                    UMaterialInterface* ParentMat = nullptr;
-                    if (UMaterialInstance* Inst = Cast<UMaterialInstance>(Walk))
-                    {
-                        ParentMat = Inst->Parent.Get();
-                    }
-                    Walk = ParentMat;
-                }
-            }
-
-            // ★12-02 15:0x 肥鱼第2步（一刀切开）：石堆两个槽直接 SetMaterial 原版材质，
-            //   一个参数都不动。出来是 Robb 那种深红斜纹 ⇒ 问题在我们的 MID；
-            //   还是粉 ⇒ 问题在渲染侧，跟参数无关。
-            //   LoadObject 原版 Hologram_Red_Inst，不走 MID。
-            UMaterialInterface* RawRedInst = LoadObject<UMaterialInterface>(nullptr,
-                TEXT("/Game/FactoryGame/Equipment/BuildGun/Material/Hologram_Red_Inst.Hologram_Red_Inst"));
-            CachedSEPHoloRedMID = nullptr;   // 不用 MID
-            // 用一个额外 static 存"原版材质直贴"标记，下面 SetMaterial 时取
-            GSEPRawRedMat = RawRedInst;
-            UE_LOG(LogSEPHologram, Warning,
-                TEXT("[SEPHoloRed] STEP2 raw Hologram_Red_Inst=%s (NO MID, NO param)"),
-                RawRedInst ? TEXT("loaded") : TEXT("FAILED"));
-        }
-        // ★12-02 15:0x 肥鱼第2步：原版 Hologram_Red_Inst 直贴（零参数改动）
-        if (UMaterialInterface* Raw = GSEPRawRedMat.Get())
-        {
-            InvalidMat = Raw;   // 一刀切开：直接用原版材质，不用 MID
-        }
-        else if (UMaterialInstanceDynamic* MID = CachedSEPHoloRedMID.Get())
-        {
-            InvalidMat = MID;
-        }
-    }
-    UMaterialInterface* HoloFallback = Cast<UMaterialInterface>(mValidPlacementMaterial.Get());
-
-    // 主节点网格 + 氮气的卫星预览网格都要刷（ ：
-    // 建造氮气节点时只有一个节点，无其他节点）。
+    // 主节点网格 + 氮气的卫星预览网格都挂 stencil（氮气建造时只有一个节点，无其他卫星）。
     TArray<UMeshComponent*> Targets;
     if (SEPHoloMesh && SEPHoloMesh->IsValidLowLevelFast())
     {
@@ -809,67 +739,41 @@ void ASEPSepNodeHologram::SEPForceHoloMaterialOnOwnMesh(EHologramMaterialState s
         }
     }
 
-    const uint8 Stencil = GetStencilForHologramMaterialState(state);
+    // 隐藏"非我方"网格组件（原版给的导向/辅助网格），它们没有预览意义、只会干扰观感。
+    {
+        TArray<UMeshComponent*> AllMeshes;
+        GetComponents<UMeshComponent>(AllMeshes);
+        for (UMeshComponent* M : AllMeshes)
+        {
+            if (!M) { continue; }
+            bool bMine = (M == SEPHoloMesh.Get());
+            for (const TObjectPtr<UStaticMeshComponent>& Sat : SEPHoloSatellites)
+            {
+                if (Sat && M == Sat.Get()) { bMine = true; break; }
+            }
+            if (bMine) { continue; }
+            M->SetVisibility(false);
+        }
+    }
 
-    // 诊断用：把每帧最终生效的材质 + stencil拼出来，变了才打一条。
-    FString SlotDesc;
+    // custom depth + stencil：原版按状态给值（invalid=6 → 红色后处理，valid=全息蓝白）。
+    const uint8 Stencil = GetStencilForHologramMaterialState(state);
     for (UMeshComponent* Comp : Targets)
     {
-        const int32 NumSlots = FMath::Max(Comp->GetNumMaterials(), 1);
-        for (int32 Index = 0; Index < NumSlots; ++Index)
-        {
-            // 能建 ⇒ 用实体同一份原生材质（预览=放下去的样子）；
-            // 不能建 ⇒ 用全息红材质当错误提示。都拿不到才退回另一种。
-            UMaterialInterface* NativeMat = (Index < SEPHoloMaterials.Num())
-                ? SEPHoloMaterials[Index].Get() : nullptr;
-
-            UMaterialInterface* WantMat = bInvalid
-                ? (InvalidMat ? InvalidMat : NativeMat)
-                : (NativeMat ? NativeMat : HoloFallback);
-            Comp->SetMaterial(Index, WantMat);
-
-            if (Comp == SEPHoloMesh.Get())
-            {
-                SlotDesc += FString::Printf(TEXT(" [%d]%s"), Index,
-                    WantMat ? *WantMat->GetName() : TEXT("<mesh default>"));
-            }
-        }
-        // ★12-02 14:5x 肥鱼：白框=custom depth+stencil6 把石堆每个碎块单独描一圈
-        //   （原版全息是整块网格所以只有外轮廓，石堆是碎块拼的才满身线框）。
-        //   invalid 时关掉 custom depth 描边，valid 时保留原版蓝白全息描边。
-        Comp->SetRenderCustomDepth(!bInvalid);
+        Comp->SetRenderCustomDepth(true);
         Comp->SetCustomDepthStencilValue(Stencil);
     }
 
-    // 诊断（状态/材质变化时才打）：stencil=5 是全息蓝白、6 是无效浅红、8 是拆除橙红（见 EOutlineColor）。
+    // 状态变化才打一条（正常摆放一次只出几条）。
     const int8 Want = bInvalid ? 1 : 0;
-    const bool bStateChanged = (SEPHoloLastInvalid != Want);
-    if (bStateChanged || SlotDesc != SEPHoloLastSlotDesc)
+    if (SEPHoloLastInvalid != Want)
     {
         SEPHoloLastInvalid = Want;
-        SEPHoloLastSlotDesc = SlotDesc;
-
-        FString BodyMat;
-        if (bInvalid)
-        {
-            BodyMat = InvalidMat ? InvalidMat->GetName() : FString(TEXT("NULL"));
-        }
-        else if (SEPHoloMaterials.Num() > 0 && SEPHoloMaterials[0])
-        {
-            BodyMat = SEPHoloMaterials[0]->GetName();
-        }
-        else
-        {
-            BodyMat = TEXT("native/none->holo");
-        }
-
-        UE_LOG(LogSEPHologram, Warning,
-            TEXT("[SEPHologram] own-mesh look state=%d invalid=%d customDepth=1 stencil=%d "
-                 "bodyMat=%s mesh=%s targetCount=%d slots:%s"),
-            (int32)state, bInvalid ? 1 : 0, (int32)Stencil, *BodyMat,
+        UE_LOG(LogSEPHologram, Log,
+            TEXT("[SEPHologram] material state=%d invalid=%d stencil=%d targets=%d mesh=%s"),
+            (int32)state, bInvalid ? 1 : 0, (int32)Stencil, Targets.Num(),
             (SEPHoloMesh && SEPHoloMesh->GetStaticMesh())
-                ? *SEPHoloMesh->GetStaticMesh()->GetName() : TEXT("none"),
-            Targets.Num(), *SlotDesc);
+                ? *SEPHoloMesh->GetStaticMesh()->GetName() : TEXT("none"));
     }
 }
 
@@ -933,6 +837,12 @@ UStaticMeshComponent* ASEPSepNodeHologram::SEPEnsureHoloMesh()
     SEPHoloMesh->SetMobility(EComponentMobility::Movable);
     SEPHoloMesh->SetCollisionEnabled(ECollisionEnabled::NoCollision);
     SEPHoloMesh->RegisterComponent();
+    // ★12-02 18:1x 打上原版全息网格标记（AFGHologram::HOLOGRAM_MESH_TAG 的 FName 值，
+    //   已从游戏主 dll 字符串确认就是 "HOLOGRAM_MESH"）。
+    //   原版 SetMaterialState / 描边按这个 tag 认自己的网格组件；打上以后原版就能接管
+    //   材质状态切换（Robb 和 PEP 都是纯原版流程 ⇒ 效果才会一致）。
+    //   用字面量而不是直接引用静态常量，避免 mod 侧链接不到该符号。
+    SEPHoloMesh->ComponentTags.AddUnique(FName(TEXT("HOLOGRAM_MESH")));
     SEPHoloMesh->SetVisibility(false);
     // 不设材质：全息图自己的合法/非法材质由 hologram 系统管，覆盖了就看不到能不能建。
     return SEPHoloMesh;
