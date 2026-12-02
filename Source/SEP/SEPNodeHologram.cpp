@@ -615,6 +615,34 @@ bool ASEPSepNodeHologram::IsValidHitResult(const FHitResult& hitResult) const
     return Super::IsValidHitResult(hitResult);
 }
 
+namespace
+{
+    // ★12-02 10:2x 缺材料红色：读原版 mPlacementMaterialState（UPROPERTY，含成本校验）。
+    //   一手：FGHologram.h:283 注释 "SetPlacementMaterialState is updated when calling
+    //   ValidatePlacementAndCost" ⇒ 缺材料时它是 HMS_ERROR(2)，且是持续字段不是一次性事件。
+    //   GetHologramMaterialState() 只管落点合法性（不管钱），所以之前一直刷回青蓝。
+    //   ABI 铁律：mPlacementMaterialState 是 FEnumProperty ⇒ 反射读底层 uint8，不碰 FORCEINLINE。
+    static EHologramMaterialState SEPGetPlacementMaterialStateReflected(
+        const ASEPSepNodeHologram* Holo)
+    {
+        if (!IsValid(Holo)) { return EHologramMaterialState::HMS_OK; }
+        if (FEnumProperty* EP = FindFProperty<FEnumProperty>(
+                Holo->GetClass(), TEXT("mPlacementMaterialState")))
+        {
+            const void* Ptr = EP->ContainerPtrToValuePtr<void>(Holo);
+            if (const FNumericProperty* Num = EP->GetUnderlyingProperty())
+            {
+                const uint8 V = static_cast<uint8>(Num->GetUnsignedIntPropertyValue(Ptr));
+                if (V <= static_cast<uint8>(EHologramMaterialState::HMS_ERROR))
+                {
+                    return static_cast<EHologramMaterialState>(V);
+                }
+            }
+        }
+        return EHologramMaterialState::HMS_OK;
+    }
+}
+
 void ASEPSepNodeHologram::PostHologramPlacement(const FHitResult& hitResult, bool callForChildren)
 {
     Super::PostHologramPlacement(hitResult, callForChildren);
@@ -623,7 +651,9 @@ void ASEPSepNodeHologram::PostHologramPlacement(const FHitResult& hitResult, boo
     // ：需要修全息投影——不能只依赖原版 SetMaterialState
     // 来给我们的自建网格上材质（它只扫自己认识的组件）。这里每帧兜底刷一次，
     // 内部有材质没变就不设的短路，不会每帧重建渲染状态。
-    SEPForceHoloMaterialOnOwnMesh(GetHologramMaterialState());
+    // ★12-02 10:2x 每帧兜底刷材质读反射的 mPlacementMaterialState（含成本校验），
+    //   缺材料时持续红色，不再被 GetHologramMaterialState() 刷回青蓝。
+    SEPForceHoloMaterialOnOwnMesh(SEPGetPlacementMaterialStateReflected(this));
 
     // ：卫星布局的归属位置要跟着全息图走。
     // 玩家选完配方后还会拿着全息图走来走去，偏移列表本身不变（那才是预览看到的东西），
@@ -639,16 +669,16 @@ void ASEPSepNodeHologram::PostHologramPlacement(const FHitResult& hitResult, boo
     }
 }
 
-// --------------------------------------------------------------------------- //
-// 全息投影材质：自建网格必须自己套（建造的时候不是全息投影模式）
-// --------------------------------------------------------------------------- //
 void ASEPSepNodeHologram::SetMaterialState(EHologramMaterialState state)
 {
     Super::SetMaterialState(state);
+    // ★12-02 10:2x 用反射读 mPlacementMaterialState（含缺材料成本校验），
+    //   不用传进来的 state（它可能只是落点判定，缺材料时会被刷回 OK）。
+    const EHologramMaterialState RealState = SEPGetPlacementMaterialStateReflected(this);
     // Super 可能把我们的自建网格也套上全息材质（它按组件扫），所以这里**强制**重刷一次，
     // 不能靠 SEPHoloLastInvalid 的短路 —— 否则同一状态连续调用时我们的网格会被 Super 染色。
     SEPHoloLastInvalid = -1;
-    SEPForceHoloMaterialOnOwnMesh(state);
+    SEPForceHoloMaterialOnOwnMesh(RealState);
 }
 
 void ASEPSepNodeHologram::SEPForceHoloMaterialOnOwnMesh(EHologramMaterialState state)
@@ -913,7 +943,9 @@ void ASEPSepNodeHologram::SEPApplyRecipeMesh()
     SEPBuildHoloSatellites(RecipeCDO->SEPResourceKey);
 
     // 网格刚换过 ⇒ 立刻补一次全息材质，否则第一帧会闪一下网格自带的实体材质。
-    SEPForceHoloMaterialOnOwnMesh(GetHologramMaterialState());
+    // ★12-02 10:2x 网格刚建好时用反射读 mPlacementMaterialState（含缺材料判定），
+    //   缺材料期间新建的网格直接刷红，而不是刷成实体青蓝色。
+    SEPForceHoloMaterialOnOwnMesh(SEPGetPlacementMaterialStateReflected(this));
 
     // ：网格/卫星都建好后，立刻按脚下地基贴一次地（之后每帧还会重贴）。
     SEPGroundHoloPreview();
