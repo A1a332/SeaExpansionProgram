@@ -7655,6 +7655,14 @@ static void SEPBuildUnderwaterPPSettings()
 {
     GSEPWaterPPSettings = GSEPWaterPPRaw;
 
+    // ★12-02 09:4x 水下整片灰白的根因：原版 BP_WaterPostProcess_Lake 自带 2 个 blendable
+    //   材质（为浅水湖设计），在 SEP 深海 + 白天强光下渲染出来就是整片灰白。
+    //   原版 grading 全中性（gain/gamma/tint 全 1.0），水色根本不靠它 ⇒ 那 2 个 blendable
+    //   就是唯一染色源，而它们染出来是灰的。清掉，改用 SceneColorTint 做青绿。
+    GSEPWaterPPSettings.WeightedBlendables.Array.Empty();
+    GSEPWaterPPSettings.bOverride_SceneColorTint = true;
+    GSEPWaterPPSettings.SceneColorTint = FColor(120, 210, 200, 255);   // 乘性青绿（≈0.47,0.82,0.78）
+
     const float Gain = FMath::Clamp(GSEPUnderwaterColorGain, 1.f, 2.5f);
     GSEPWaterPPSettings.bOverride_ColorGain = true;
     GSEPWaterPPSettings.ColorGain = FVector4(Gain, Gain, Gain, 1.f);
