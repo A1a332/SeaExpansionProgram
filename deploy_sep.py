@@ -117,7 +117,48 @@ def package():
         sys.exit(rc)
     z = find_windows_zip()
     print(f"[deploy] PackagePlugin done. Windows zip: {z}")
+    patch_zip_modules(z)
     return z
+
+
+def patch_zip_modules(zip_path):
+    """★2026-12-02 修：发布包的 .modules 必须写 BuildId="SML"。
+
+    Alpakit 生成的是构建号（如 520140），而 SML 的 ModuleManager 严格比较
+    `Manifest.BuildId == 当前引擎 BuildId`（该值随每次游戏更新变化）。
+    写死数字 ⇒ 玩家游戏一更新就报「无法找到模块 SEP」（0.0.2 实测踩中：
+    包内 520140，玩家游戏 523335）。
+    """
+    import zipfile as _zf
+    import shutil as _sh
+    import os as _os
+    if not _os.path.exists(zip_path):
+        return
+    bak = zip_path + ".bak_buildid"
+    _sh.copy2(zip_path, bak)
+    with _zf.ZipFile(bak) as z:
+        items = [(i, z.read(i.filename)) for i in z.infolist()]
+    changed = []
+    with _zf.ZipFile(zip_path, "w", _zf.ZIP_DEFLATED, compresslevel=6) as z:
+        for info, data in items:
+            if info.filename.endswith(".modules"):
+                try:
+                    d = json.loads(data.decode("utf-8-sig"))
+                    if d.get("BuildId") != BUILD_ID:
+                        changed.append(f"{_os.path.basename(info.filename)}:{d.get('BuildId')}")
+                        d["BuildId"] = BUILD_ID
+                        data = json.dumps(d, indent=1, ensure_ascii=False).encode("utf-8")
+                except Exception as e:
+                    print(f"[deploy] WARN .modules parse failed {info.filename}: {e}")
+            zi = _zf.ZipInfo(info.filename, date_time=info.date_time)
+            zi.compress_type = _zf.ZIP_DEFLATED
+            zi.external_attr = info.external_attr
+            z.writestr(zi, data)
+    _os.remove(bak)
+    if changed:
+        print(f"[deploy] patched {len(changed)} .modules -> BuildId={BUILD_ID}: {changed}")
+    else:
+        print(f"[deploy] .modules already BuildId={BUILD_ID}")
 
 
 def patch_modules(target_dir):
